@@ -17,6 +17,8 @@ services:
         generateValue: true
       - key: DASHBOARD_PASSWORD
         sync: false
+      - key: ALLOW_SPOT_FALLBACK
+        value: "true"
       - key: COINGLASS_ENABLED
         value: "false"
       - key: SYSTEM_ALERTS_ENABLED
