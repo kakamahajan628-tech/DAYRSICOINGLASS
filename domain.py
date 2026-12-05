@@ -3,11 +3,17 @@ from datetime import datetime, timedelta, timezone
 import math
 
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
-FRAMES = {"1h": 3600, "4h": 14400, "1d": 86400}
+# 1970-01-01 was Thursday; crypto weekly candles align to Monday 00:00 UTC (+4 days).
+WEEK_OFFSET = 4 * 86400
+FRAMES = {"1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+RULE_FRAMES = ("1h", "4h", "1d")
+# Wilder RSI14 needs >= 16 closes for (rsi, previous_rsi); mature coins still fetch limit=200.
+MIN_BARS = {"1h": 50, "4h": 50, "1d": 30, "1w": 16}
 EXCHANGES = ("Binance", "Bybit", "OKX", "Bitget", "Gate", "KuCoin")
 
+
 def valid_symbol(value):
-    return isinstance(value,str) and 1<=len(value)<=25 and value.isalnum()
+    return isinstance(value, str) and 1 <= len(value) <= 25 and value.isalnum()
 
 
 def num(value):
@@ -32,7 +38,13 @@ def slot_info(epoch):
     scheduled = int(epoch // 1800) * 1800
     start = day_start(scheduled)
     return {"key": str(scheduled), "scheduled": scheduled, "scheduled_ist": stamp(scheduled),
-            "day": datetime.fromtimestamp(start, IST).date().isoformat(), "slot": int((scheduled-start)//1800)+1}
+            "day": datetime.fromtimestamp(start, IST).date().isoformat(), "slot": int((scheduled - start) // 1800) + 1}
+
+
+def bar_boundary(epoch, frame):
+    seconds = FRAMES[frame]
+    offset = WEEK_OFFSET if frame == "1w" else 0
+    return int((epoch - offset) // seconds) * seconds + offset
 
 
 def valid_rsi(value):
@@ -42,7 +54,7 @@ def valid_rsi(value):
 
 def entry_pass(metrics):
     return all(valid_rsi(metrics.get(tf, {}).get("rsi")) and valid_rsi(metrics.get(tf, {}).get("previous_rsi"))
-        and 70 <= metrics[tf]["rsi"] <= 100 and metrics[tf]["rsi"] > metrics[tf]["previous_rsi"] for tf in FRAMES)
+        and 70 <= metrics[tf]["rsi"] <= 100 and metrics[tf]["rsi"] > metrics[tf]["previous_rsi"] for tf in RULE_FRAMES)
 
 
 def crosses(previous, current):
@@ -53,46 +65,50 @@ def crosses(previous, current):
 def rsi(closes, length=14):
     if len(closes) <= length:
         return None
-    changes = [b-a for a, b in zip(closes, closes[1:])]
-    gain = sum(max(c, 0) for c in changes[:length])/length
-    loss = sum(max(-c, 0) for c in changes[:length])/length
+    changes = [b - a for a, b in zip(closes, closes[1:])]
+    gain = sum(max(c, 0) for c in changes[:length]) / length
+    loss = sum(max(-c, 0) for c in changes[:length]) / length
     for change in changes[length:]:
-        gain = (gain*(length-1)+max(change, 0))/length
-        loss = (loss*(length-1)+max(-change, 0))/length
-    return (100.0 if gain else None) if not loss else 100-100/(1+gain/loss)
+        gain = (gain * (length - 1) + max(change, 0)) / length
+        loss = (loss * (length - 1) + max(-change, 0)) / length
+    return (100.0 if gain else None) if not loss else 100 - 100 / (1 + gain / loss)
 
 
 def mfi(candles, length=14):
     if len(candles) <= length:
         return None
-    tp = [(r["h"]+r["l"]+r["c"])/3 for r in candles]
+    tp = [(r["h"] + r["l"] + r["c"]) / 3 for r in candles]
     positive = negative = 0
-    for i in range(len(candles)-length, len(candles)):
-        flow = tp[i]*candles[i]["v"]
-        if tp[i] > tp[i-1]:
+    for i in range(len(candles) - length, len(candles)):
+        flow = tp[i] * candles[i]["v"]
+        if tp[i] > tp[i - 1]:
             positive += flow
-        elif tp[i] < tp[i-1]:
+        elif tp[i] < tp[i - 1]:
             negative += flow
-    return (100.0 if positive else None) if not negative else 100-100/(1+positive/negative)
+    return (100.0 if positive else None) if not negative else 100 - 100 / (1 + positive / negative)
 
 
 def indicators(candles, frame, now):
     seconds = FRAMES[frame]
-    rows = sorted({r["t"]: r for r in candles if r["t"]+seconds <= now}.values(), key=lambda r:r["t"])
-    if len(rows) < 100:
+    offset = WEEK_OFFSET if frame == "1w" else 0
+    min_bars = MIN_BARS[frame]
+    rows = sorted({r["t"]: r for r in candles if r["t"] + seconds <= now}.values(), key=lambda r: r["t"])
+    if len(rows) < min_bars:
         raise ValueError("INSUFFICIENT_CLOSED_HISTORY")
-    expected = int(now//seconds)*seconds-seconds
+    expected = bar_boundary(now, frame) - seconds
     if rows[-1]["t"] != expected:
         raise ValueError("STALE_OR_MISALIGNED_CANDLE")
-    if any(b["t"]-a["t"] != seconds for a, b in zip(rows[-100:], rows[-99:])):
+    # Warm-up must be contiguous. Discard older bars before the last gap
+    # instead of failing when an older historical gap exists outside the recent window.
+    gaps = [i for i in range(1, len(rows)) if rows[i]["t"] - rows[i - 1]["t"] != seconds]
+    if gaps:
+        rows = rows[gaps[-1]:]
+    if len(rows) < min_bars:
         raise ValueError("CANDLE_GAP")
-    # Warm-up must also be contiguous. Discard older bars before the last gap
-    # instead of allowing them to change Wilder's seed across missing history.
-    gaps=[i for i in range(1,len(rows)) if rows[i]["t"]-rows[i-1]["t"]!=seconds]
-    if gaps: rows=rows[gaps[-1]:]
-    if any(r["t"]%seconds for r in rows): raise ValueError("MISALIGNED_CANDLE")
+    if any((r["t"] - offset) % seconds for r in rows):
+        raise ValueError("MISALIGNED_CANDLE")
     closes = [r["c"] for r in rows]
     return {"rsi": rsi(closes), "previous_rsi": rsi(closes[:-1]), "mfi": mfi(rows),
-            "bar_open": rows[-1]["t"], "bar_close": rows[-1]["t"]+seconds,
+            "bar_open": rows[-1]["t"], "bar_close": rows[-1]["t"] + seconds,
             "close": rows[-1]["c"], "high": rows[-1]["h"], "low": rows[-1]["l"],
             "volume_base": rows[-1]["v"], "history_bars": len(rows), "candles": rows[-8:]}
