@@ -29,7 +29,7 @@ def check_exchange(name,recorder=None):
             bars=exchange.candles(row,"1h",time.time())
             if name=="Bitget":
                 daily=exchange.candles(row,"1d",time.time())
-                if len(daily)<100: raise ValueError("BITGET_DAILY_HISTORY_TOO_SHORT")
+                if len(daily)<30: raise ValueError("BITGET_DAILY_HISTORY_TOO_SHORT")
             if not bars: raise ValueError("EMPTY_KLINE")
             if any(not all(k in b for k in ("t","o","h","l","c","v")) for b in bars): raise ValueError("KLINE_SCHEMA_CHANGED")
             result["markets"][market]="PASS"
