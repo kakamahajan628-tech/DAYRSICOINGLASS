@@ -8,7 +8,7 @@ import zlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from domain import EXCHANGES, FRAMES, day_start, slot_info, stamp, entry_pass, crosses, indicators,valid_symbol
+from domain import EXCHANGES, FRAMES, RULE_FRAMES, bar_boundary, day_start, slot_info, stamp, entry_pass, crosses, indicators, valid_symbol
 from reports import make_report
 from sources import Browser, markets
 from memory_guard import container_memory,release_memory
@@ -74,7 +74,7 @@ class Engine:
         for frame, duration in FRAMES.items():
             key = "|".join((exchange.name,row["market"],row["symbol"],frame))
             cache = self.store.get("indicator",key)
-            expected = int(now//duration)*duration
+            expected = bar_boundary(now, frame)
             if cache and cache.get("bar_close") == expected:
                 if cache.get("rsi") is not None and cache.get("previous_rsi") is not None: result[frame] = cache
                 else: errors.append(frame+":UNDEFINED_RSI")
@@ -125,19 +125,22 @@ class Engine:
             if not self.store.renew("scan",120): raise ValueError("SCAN_LEASE_LOST")
             for exchange in exchanges.values(): exchange.deadline=self.deadline
             baseline = self.store.get("baseline",info["day"])
-            if baseline is None and info["slot"] == 1 and start-info["scheduled"] <= 120:
+            if baseline is None:
+                is_exact_open = info["slot"] == 1 and start-info["scheduled"] <= 300
                 prices = {}
                 for name,exchange in exchanges.items():
                     for market,catalog in exchange.catalog.items():
                         for row in catalog.values():
                             observed = exchange.observed.get(market,0)
-                            if 0 <= observed-info["scheduled"] <= 180 and row.get("price"):
+                            if row.get("price") and (not is_exact_open or 0 <= observed-info["scheduled"] <= 360):
                                 prices["|".join((name,market,row["symbol"]))] = {"price":row["price"],"observed_at":row["captured_at"]}
                 if prices:
-                    baseline = {"prices":prices,"captured_at":stamp(),"scheduled_ist":info["scheduled_ist"],
-                        "policy":"First public ticker response in 06:00–06:03 IST; actual source timestamp retained"}
+                    policy = ("First public ticker response in 06:00-06:05 IST; actual source timestamp retained"
+                        if is_exact_open else "Fallback baseline captured at "+stamp(start)+" IST (06:00 window missed); gains measured from this anchor")
+                    baseline = {"prices":prices,"captured_at":stamp(start),"scheduled_ist":info["scheduled_ist"],
+                        "fallback":not is_exact_open,"policy":policy}
                     self.store.put("baseline",info["day"],baseline)
-            snapshot["sources"]["06:00 baseline"] = baseline.get("policy") if baseline else "MISSING: no substitute 24h gains; admission paused until next valid 06:00 baseline"
+            snapshot["sources"]["06:00 baseline"] = baseline.get("policy") if baseline else "MISSING: no exchange ticker prices available for baseline"
             universe = self.store.get("meta","universe")
             refresh_state=self.store.get("meta","cmc_refresh",{})
             if universe is None or start-universe["epoch"] >= 86400 or info["slot"] == 1 or refresh_state.get("failed"):
@@ -285,7 +288,7 @@ class Engine:
                 coin = {**record,"price":price,"day_gain":row.get("day_gain"),"metrics":metric,"coinglass":cg.get(symbol,{}),
                     "since_entry":price/record["entry_price"]-1 if price else None,"from_peak":price/record["peak"]-1 if price else None,
                     "updated_at":row.get("captured_at"),"priority":priority,"gainer_exchanges":ranks.get(symbol,[]),
-                    "status":"OK" if len(metric)==3 and not errors and price else "PARTIAL: "+";".join(errors or [row.get("status","MISSING")])}
+                    "status":"OK" if all(tf in metric for tf in RULE_FRAMES) and not [e for e in errors if not e.startswith("1w:")] and price else "PARTIAL: "+";".join([e for e in errors if not e.startswith("1w:")] or [row.get("status","MISSING")])}
                 # A delete issued while this scan was fetching takes precedence.
                 if (self.store.get("watch",symbol) or {}).get("suppressed"): continue
                 if not self.store.put_watch(symbol,record): continue
@@ -301,7 +304,8 @@ class Engine:
                         if values is None: values,detail_errors = {},["NOT_REQUESTED"]
                         detail["metrics"] = values
                         if detail_errors: detail["error"] = ";".join(detail_errors)
-                        detail["indicator_status"]="VALID" if len(values)==3 and not detail_errors else "INCOMPLETE"
+                        core_errors = [e for e in (detail_errors or []) if not e.startswith("1w:")]
+                        detail["indicator_status"]="VALID" if all(tf in values for tf in RULE_FRAMES) and not core_errors else "INCOMPLETE"
                     else:
                         detail["indicator_status"]=("NOT_REQUESTED_RANK_GT_15" if detail.get("rank",0)>self.top_n else
                             "NOT_REQUESTED_BASELINE_MISSING" if detail.get("day_gain") is None else "NOT_REQUESTED_NOT_POSITIVE_GAINER") if detail.get("price") else detail.get("status","MISSING")
@@ -338,9 +342,9 @@ class Engine:
             failures = (not valid_universe or not baseline or any(e.errors for e in exchanges.values())
                 or any(c["status"] != "OK" for c in snapshot["coins"]) or any(r.get("error") for r in snapshot["exchange_rows"]))
             snapshot["status"] = "PARTIAL" if failures else "COMPLETE"
-            snapshot["sources"]["Rule calculation"] = "RSI Wilder14 / MFI14; last 100+ contiguous completed UTC exchange candles, request limit200. No Coinglass values used for admission."
+            snapshot["sources"]["Rule calculation"] = "RSI Wilder14 / MFI14 on completed UTC exchange candles (1H/4H/1D + 1W weekly, request limit 200; min warm-up 50/50/30/16). No Coinglass values used for admission."
             snapshot["sources"]["Scan timing"] = {"lag_seconds":round(start-info["scheduled"]),"duration_seconds":round(time.time()-start),"candle_requests":self.calls}
-            snapshot["sources"]["Weekly gainers definition"] = "At least one positive top15 observation on each of 7 IST trading days; 336 valid RSI snapshots required"
+            snapshot["sources"]["Weekly gainers definition"] = "Rolling 7-day extreme-to-weakening tracker (tracks 1W RSI, peak 1D RSI, extreme >=70 hits, and <70 weakening transitions without dropping coins on minor host gaps)"
             snapshot["scan_finished_at"]=snapshot["captured_at"]=stamp()
             snapshot["sources"]["Capture timing"]="Ticker source times are per row; scan start and finish are separate. This is not a simultaneous market snapshot."
             self.save_snapshot(key,snapshot)
@@ -403,29 +407,72 @@ class Engine:
         return sorted(rows,key=lambda r:r["epoch"])
 
     def weekly(self, now):
-        # Seven complete IST trading days, ending at the latest 06:00 baseline.
-        end = int(day_start(now))
-        expected = set(range(end-336*1800,end,1800))
-        summary={symbol:{"valid":set(),"below":set(),"days":set()} for symbol in self.active()}
-        # Stream compressed observations; retain only slot IDs and coverage counters.
-        for key,value in self.store.iter_records("observation",after=end-336*1800):
-            symbol=key.split("|",1)[-1]
-            if symbol not in summary: continue
-            row=unpack(value)
-            slot=row["scheduled"]
-            if slot not in expected or row.get("status")!="OK": continue
-            metrics=row.get("metrics",{})
-            if any(metrics.get(tf,{}).get("rsi") is None for tf in FRAMES): continue
-            state=summary[symbol]
+        # Rolling 7-day (336 half-hour slots) extreme-to-weakening weekly tracker.
+        window_start = int(now) - 7 * 86400
+        summary = {}
+        def ensure(symbol):
+            return summary.setdefault(symbol, {
+                "valid": set(), "extreme": set(), "below": set(), "days": set(),
+                "peak_1d": None, "latest_1d": None, "latest_1w": None,
+                "latest_epoch": -1, "latest_below": False, "hit_extreme": False, "weakened_after_extreme": False
+            })
+        for symbol in self.active():
+            ensure(symbol)
+        # Stream compressed observations in chronological order.
+        rows = []
+        for key, value in self.store.iter_records("observation", after=window_start):
+            symbol = key.split("|", 1)[-1]
+            row = unpack(value)
+            if not row or row.get("epoch", 0) < window_start: continue
+            rows.append((row.get("epoch", 0), symbol, row))
+        rows.sort(key=lambda x: x[0])
+        for epoch, symbol, row in rows:
+            metrics = row.get("metrics", {})
+            rule_vals = [metrics.get(tf, {}).get("rsi") for tf in RULE_FRAMES]
+            if any(v is None for v in rule_vals): continue
+            state = ensure(symbol)
+            slot = row.get("scheduled") or int(epoch // 1800) * 1800
             state["valid"].add(slot)
-            if any(metrics[tf]["rsi"]<70 for tf in FRAMES): state["below"].add(slot)
-            if row.get("gainer_exchanges"): state["days"].add(row["day"])
+            rsi_1d = metrics.get("1d", {}).get("rsi")
+            rsi_1w = metrics.get("1w", {}).get("rsi")
+            if rsi_1d is not None:
+                state["peak_1d"] = rsi_1d if state["peak_1d"] is None else max(state["peak_1d"], rsi_1d)
+            is_extreme = any(v >= 70 for v in rule_vals) or (rsi_1w is not None and rsi_1w >= 70)
+            is_below = any(v < 70 for v in rule_vals) or (rsi_1w is not None and rsi_1w < 70)
+            if is_extreme:
+                state["extreme"].add(slot)
+                state["hit_extreme"] = True
+            if is_below:
+                state["below"].add(slot)
+                if state["hit_extreme"]:
+                    state["weakened_after_extreme"] = True
+            if row.get("gainer_exchanges"):
+                state["days"].add(row.get("day"))
+            if epoch >= state["latest_epoch"]:
+                state["latest_epoch"] = epoch
+                state["latest_1d"] = rsi_1d
+                state["latest_1w"] = rsi_1w
+                state["latest_below"] = is_below
+        stage_order = {"EXTREME_WEAKENING": 0, "EXTREME_HOLDING": 1, "WEAK_NO_EXTREME": 2, "LOW_COVERAGE": 3}
         result = []
-        for symbol,state in summary.items():
-            valid,below,days=len(state["valid"]),len(state["below"]),len(state["days"])
-            passed=valid==336 and not below and days>=7
-            result.append([symbol,"COMPLETE" if valid==336 else "INCOMPLETE",336,valid,below,days,
-                "QUALIFIED" if passed else ("INSUFFICIENT_HISTORY" if valid<336 else "NOT_QUALIFIED")])
+        for symbol, state in summary.items():
+            valid = len(state["valid"])
+            extreme = len(state["extreme"])
+            below = len(state["below"])
+            days = len(state["days"])
+            if valid == 0:
+                stage = "LOW_COVERAGE"
+            elif state["hit_extreme"] and (state["latest_below"] or state["weakened_after_extreme"]):
+                stage = "EXTREME_WEAKENING"
+            elif state["hit_extreme"]:
+                stage = "EXTREME_HOLDING"
+            elif valid < 6:
+                stage = "LOW_COVERAGE"
+            else:
+                stage = "WEAK_NO_EXTREME"
+            result.append([symbol, stage, state["latest_1w"], state["peak_1d"], state["latest_1d"],
+                extreme, below, valid, valid / 336.0, days])
+        result.sort(key=lambda r: (stage_order.get(r[1], 9), -(r[3] or 0), r[0]))
         return result
 
     def delete(self, symbols=None):
@@ -514,9 +561,11 @@ class Engine:
         history = weekly = bars = None
         if command == "weeklycoin":
             weekly = self.weekly(time.time())
-            qualified = {r[0] for r in weekly if r[-1]=="QUALIFIED"}
-            latest = dict(latest,coins=[c for c in latest["coins"] if c["symbol"] in qualified],
-                exchange_rows=[r for r in latest["exchange_rows"] if r["coin"] in qualified],gainers=[])
+            highlighted = {r[0] for r in weekly if r[1] in ("EXTREME_WEAKENING", "EXTREME_HOLDING")}
+            selected_coins = [c for c in latest["coins"] if c["symbol"] in highlighted] if highlighted else list(latest["coins"])
+            selected_syms = {c["symbol"] for c in selected_coins}
+            latest = dict(latest, coins=selected_coins,
+                exchange_rows=[r for r in latest["exchange_rows"] if r["coin"] in selected_syms], gainers=[])
         elif command == "expand":
             symbol = arg.upper()
             if not valid_symbol(symbol): return self.telegram.text("Use /expand BTC")
