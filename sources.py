@@ -188,13 +188,19 @@ class Exchange:
         return found
 
     def select(self, coin, pinned=None):
-        # A failed futures request is not evidence that the future is absent.
+        allow_spot_fallback = os.getenv("ALLOW_SPOT_FALLBACK", "true").lower() == "true"
         if pinned:
             market, symbol = pinned
             row = self.catalog[market].get(coin)
-            if market in self.errors: return {"status":"ACCESS_ERROR","error":self.errors[market]}
+            if market in self.errors:
+                if market == "futures" and allow_spot_fallback and "spot" not in self.errors and coin in self.catalog["spot"]:
+                    return {**self.catalog["spot"][coin], "fallback_reason": "FUTURES_" + str(self.errors["futures"])}
+                return {"status":"ACCESS_ERROR","error":self.errors[market]}
             return row if row and row["symbol"] == symbol else {"status":"NOT_LISTED"}
-        if "futures" in self.errors: return {"status":"ACCESS_ERROR","error":self.errors["futures"]}
+        if "futures" in self.errors:
+            if allow_spot_fallback and "spot" not in self.errors and coin in self.catalog["spot"]:
+                return {**self.catalog["spot"][coin], "fallback_reason": "FUTURES_" + str(self.errors["futures"])}
+            return {"status":"ACCESS_ERROR","error":self.errors["futures"]}
         if coin in self.catalog["futures"]: return self.catalog["futures"][coin]
         if "spot" in self.errors: return {"status":"ACCESS_ERROR","error":self.errors["spot"]}
         return self.catalog["spot"].get(coin,{"status":"NOT_LISTED"})
@@ -207,43 +213,24 @@ class Exchange:
             return [candle(*x[:6]) for x in data]
         if self.name == "Bybit":
             data = self.get(market,"/v5/market/kline",category="linear" if future else "spot",symbol=symbol,
-                interval={"1h":"60","4h":"240","1d":"D"}[frame],limit=200)["result"]["list"]
+                interval={"1h":"60","4h":"240","1d":"D","1w":"W"}[frame],limit=200)["result"]["list"]
             return [candle(*x[:6]) for x in data]
         if self.name == "OKX":
-            data = self.get(market,"/api/v5/market/candles",instId=symbol,bar={"1h":"1H","4h":"4H","1d":"1Dutc"}[frame],limit=200)["data"]
+            data = self.get(market,"/api/v5/market/candles",instId=symbol,bar={"1h":"1H","4h":"4H","1d":"1Dutc","1w":"1Wutc"}[frame],limit=200)["data"]
             return [candle(x[0],*x[1:5],x[6]) for x in data if x[8] == "1"]
         if self.name == "Bitget":
-            if frame == "1d":
-                # UTC daily bars need six verified 4H bars each. History endpoint
-                # pages beyond the recent-candle 90-day window. No gap filling.
-                collected={}
-                end=int(now*1000)
-                for _ in range(13):
-                    data=self.get(market,"/api/v3/market/history-candles",
-                        category="USDT-FUTURES" if future else "SPOT",symbol=symbol,
-                        interval="4H",limit=100,endTime=end)["data"]
-                    page=[candle(*x[:6]) for x in data]
-                    if not page: break
-                    oldest=min(r["t"] for r in page)
-                    previous=len(collected)
-                    collected.update((r["t"],r) for r in page)
-                    if len(collected)==previous: raise ValueError("BITGET_HISTORY_PAGINATION_STALLED")
-                    daily=utc_days_from_4h(collected.values())
-                    completed=[r for r in daily if r["t"]+86400<=now]
-                    if len(completed)>=199: return completed[-200:]
-                    end=oldest*1000-1
-                    if len(page)<100: break
-                return utc_days_from_4h(collected.values())
+            interval = {"1h":"1H","4h":"4H","1d":"1Dutc","1w":"1Wutc"}[frame]
             data = self.get(market,"/api/v3/market/candles",category="USDT-FUTURES" if future else "SPOT",symbol=symbol,
-                interval="1H" if frame == "1h" else "4H",limit=200)["data"]
+                interval=interval,limit=200)["data"]
             return [candle(*x[:6]) for x in data]
         if self.name == "Gate":
+            gate_interval = {"1h":"1h","4h":"4h","1d":"1d","1w":"7d"}[frame]
             if future:
-                data = self.get(market,"/futures/usdt/candlesticks",contract=symbol,interval=frame,limit=200)
+                data = self.get(market,"/futures/usdt/candlesticks",contract=symbol,interval=gate_interval,limit=200)
                 factor = instrument.get("factor")
                 if factor is None: raise ValueError("CONTRACT_MULTIPLIER_MISSING")
                 return [candle(x["t"],x["o"],x["h"],x["l"],x["c"],float(x["v"])*factor) for x in data]
-            data = self.get(market,"/spot/candlesticks",currency_pair=symbol,interval=frame,limit=200)
+            data = self.get(market,"/spot/candlesticks",currency_pair=symbol,interval=gate_interval,limit=200)
             return [candle(x[0],x[5],x[3],x[4],x[2],x[6]) for x in data]
         if self.name == "KuCoin":
             if future:
@@ -252,7 +239,7 @@ class Exchange:
                 factor = instrument.get("factor")
                 if factor is None: raise ValueError("CONTRACT_MULTIPLIER_MISSING")
                 return [candle(x[0],*x[1:5],float(x[5])*factor) for x in data]
-            data = self.get(market,"/api/v1/market/candles",symbol=symbol,type={"1h":"1hour","4h":"4hour","1d":"1day"}[frame],
+            data = self.get(market,"/api/v1/market/candles",symbol=symbol,type={"1h":"1hour","4h":"4hour","1d":"1day","1w":"1week"}[frame],
                 startAt=int(now-201*FRAMES[frame]),endAt=int(now))["data"]
             return [candle(x[0],x[1],x[3],x[4],x[2],x[5]) for x in data]
         raise ValueError("UNKNOWN_EXCHANGE")
