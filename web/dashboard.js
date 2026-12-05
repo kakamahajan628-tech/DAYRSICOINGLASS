@@ -10,7 +10,7 @@ function render(){
  $("empty").hidden=coins.length>0;
  for(const c of coins){
   const row=document.createElement("tr");row.tabIndex=0;
-  const values=[c.symbol,c.priority,c.exchange+" / "+c.market,number(c.price,10),c.day_gain==null?"—":number(c.day_gain*100)+"%",...['1h','4h','1d'].map(tf=>number(c.metrics?.[tf]?.rsi,1)),c.coverage?c.coverage.valid+" / "+c.coverage.expected:"—"];
+  const values=[c.symbol,c.priority,c.exchange+" / "+c.market,number(c.price,10),c.day_gain==null?"—":number(c.day_gain*100)+"%",...['1h','4h','1d','1w'].map(tf=>number(c.metrics?.[tf]?.rsi,1)),c.coverage?c.coverage.valid+" / "+c.coverage.expected:"—"];
   values.forEach((v,i)=>{const cell=document.createElement("td");cell.textContent=v;if(i>2)cell.className="num";if(i===1&&c.priority.includes("BELOW 70"))cell.className="priority";row.append(cell);});
   const select=()=>{$("coin").value=c.symbol;loadHistory();};row.onclick=select;row.onkeydown=e=>{if(e.key==="Enter")select();};tbody.append(row);
  }
