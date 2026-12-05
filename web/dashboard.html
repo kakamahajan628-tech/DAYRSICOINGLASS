@@ -1,3 +1,5 @@
+web/dashboard.html
+
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Market Watchlist</title>
 <style>
@@ -5,7 +7,7 @@
 </style></head><body>
 <header><div><h1>Market Watchlist</h1><p id="asof">Loading stored market data…</p></div><form method="post" action="/logout"><button>Sign out</button></form></header>
 <div class="toolbar"><span class="badge" id="status">Connecting</span><button id="refresh">Refresh</button><label><input type="checkbox" id="priority"> Below 70 only</label></div><div id="error" role="status"></div>
-<section><h2>Retained coins</h2><div class="scroll"><table><thead><tr><th>Coin</th><th>Priority</th><th>Source</th><th>USDT price</th><th>06:00 gain</th><th>RSI 1H</th><th>RSI 4H</th><th>RSI 1D</th><th>RSI coverage</th></tr></thead><tbody id="coins"></tbody></table></div><p id="empty" hidden>No retained coins in this snapshot.</p></section>
-<section><div class="toolbar"><h2>Observed history</h2><label>Coin <select id="coin"><option value="">Select a coin</option></select></label><label>Series <select id="series"><option value="price">Price USDT</option><option value="1h">RSI 1H</option><option value="4h">RSI 4H</option><option value="1d">RSI 1D</option></select></label></div><canvas id="chart" aria-label="Observed coin history"></canvas><p id="chart-note">Seven observed days. Missing slots break the line. Times are IST.</p></section>
+<section><h2>Retained coins</h2><div class="scroll"><table><thead><tr><th>Coin</th><th>Priority</th><th>Source</th><th>USDT price</th><th>06:00 gain</th><th>RSI 1H</th><th>RSI 4H</th><th>RSI 1D</th><th>RSI 1W</th><th>RSI coverage</th></tr></thead><tbody id="coins"></tbody></table></div><p id="empty" hidden>No retained coins in this snapshot.</p></section>
+<section><div class="toolbar"><h2>Observed history</h2><label>Coin <select id="coin"><option value="">Select a coin</option></select></label><label>Series <select id="series"><option value="price">Price USDT</option><option value="1h">RSI 1H</option><option value="4h">RSI 4H</option><option value="1d">RSI 1D</option><option value="1w">RSI 1W</option></select></label></div><canvas id="chart" aria-label="Observed coin history"></canvas><p id="chart-note">Seven observed days. Missing slots break the line. Times are IST.</p></section>
 <section><h2>Data sources and system health</h2><div id="sources"></div><p id="health"></p></section>
 <footer>Stored observations update every 30 minutes while the service runs. All prices are USDT. Source quote times differ. Coinglass display values are separate from exchange candle RSI.</footer><script src="/dashboard.js" defer></script></body></html>
