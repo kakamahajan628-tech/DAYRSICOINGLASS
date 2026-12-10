@@ -220,6 +220,10 @@ class Exchange:
             return [candle(x[0],*x[1:5],x[6]) for x in data if x[8] == "1"]
         if self.name == "Bitget":
             interval = {"1h":"1H","4h":"4H","1d":"1Dutc","1w":"1Wutc"}[frame]
+            if frame == "1w":
+                data = self.get(market,"/api/v3/market/history-candles",category="USDT-FUTURES" if future else "SPOT",symbol=symbol,
+                    interval=interval,limit=100,endTime=int(now*1000))["data"]
+                return [candle(*x[:6]) for x in data]
             data = self.get(market,"/api/v3/market/candles",category="USDT-FUTURES" if future else "SPOT",symbol=symbol,
                 interval=interval,limit=200)["data"]
             return [candle(*x[:6]) for x in data]
