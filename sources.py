@@ -217,7 +217,8 @@ class Exchange:
             return [candle(*x[:6]) for x in data]
         if self.name == "OKX":
             data = self.get(market,"/api/v5/market/candles",instId=symbol,bar={"1h":"1H","4h":"4H","1d":"1Dutc","1w":"1Wutc"}[frame],limit=200)["data"]
-            return [candle(x[0],*x[1:5],x[6]) for x in data if x[8] == "1"]
+            live_rsi = os.getenv("LIVE_CANDLE_RSI", "true").lower() == "true"
+            return [candle(x[0],*x[1:5],x[6]) for x in data if live_rsi or x[8] == "1"]
         if self.name == "Bitget":
             interval = {"1h":"1H","4h":"4H","1d":"1Dutc","1w":"1Wutc"}[frame]
             if frame == "1w":
