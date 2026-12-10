@@ -96,7 +96,11 @@ def indicators(candles, frame, now):
     if len(rows) < min_bars:
         raise ValueError("INSUFFICIENT_CLOSED_HISTORY")
     expected = bar_boundary(now, frame) - seconds
-    if rows[-1]["t"] != expected:
+    if frame == "1w":
+        # Some venues (e.g. Gate Futures 7d) align weekly bars to Thursday UTC instead of Monday UTC.
+        if not (now - seconds <= rows[-1]["t"] + seconds <= now):
+            raise ValueError("STALE_OR_MISALIGNED_CANDLE")
+    elif rows[-1]["t"] != expected:
         raise ValueError("STALE_OR_MISALIGNED_CANDLE")
     # Warm-up must be contiguous. Discard older bars before the last gap
     # instead of failing when an older historical gap exists outside the recent window.
@@ -105,7 +109,9 @@ def indicators(candles, frame, now):
         rows = rows[gaps[-1]:]
     if len(rows) < min_bars:
         raise ValueError("CANDLE_GAP")
-    if any((r["t"] - offset) % seconds for r in rows):
+    if frame != "1w" and any((r["t"] - offset) % seconds for r in rows):
+        raise ValueError("MISALIGNED_CANDLE")
+    elif frame == "1w" and any((r["t"] - rows[0]["t"]) % seconds for r in rows):
         raise ValueError("MISALIGNED_CANDLE")
     closes = [r["c"] for r in rows]
     return {"rsi": rsi(closes), "previous_rsi": rsi(closes[:-1]), "mfi": mfi(rows),
