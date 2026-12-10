@@ -46,9 +46,11 @@ class Health:
         admission=sources.get("Admission decision","")
         self.incident("admission",admission.startswith("PAUSED"),"Admission "+admission)
         self.incident("empty_scan",not snapshot.get("coins") and not snapshot.get("gainers") and snapshot.get("status")=="PARTIAL","No evaluated watchlist or gainer data at "+snapshot.get("scheduled_ist",key))
+        ignore_geo=os.getenv("IGNORE_GEO_BLOCKED","true").lower()=="true"
         for name in ("Binance","Bybit","OKX","Bitget","Gate","KuCoin"):
             data=sources.get(name,{})
-            errors=data.get("errors",{}) if isinstance(data,dict) else {}
+            raw_errors=data.get("errors",{}) if isinstance(data,dict) else {}
+            errors={k:v for k,v in raw_errors.items() if not (ignore_geo and str(v) in ("HTTP_451","HTTP_403"))}
             self.incident("source_"+name,bool(errors),name+" source errors: "+", ".join(k+"="+v for k,v in errors.items()))
         if os.getenv("COINGLASS_ENABLED","false").lower()=="true":
             cg=str(sources.get("Coinglass",""))
