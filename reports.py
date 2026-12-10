@@ -1,160 +1,166 @@
-"""Production XLSX renderer for a standalone Python deployment."""
+"""Clean, deduplicated trader-grade XLSX renderer (1 row per coin, zero noise)."""
 from datetime import datetime
 from pathlib import Path
 import textwrap
 import xlsxwriter
 from domain import IST, FRAMES, stamp
-from quality import source_rows
 
-HEADERS = ["Coin", "Name", "Priority", "Rule exchange", "Market", "Price USDT", "06:00 gain %",
-    "Return since entry %", "Recorded peak USDT", "From peak %",
+WATCHLIST_HEADERS = [
+    "Coin", "Signal / Priority", "Exchange", "Market", "Price USDT",
+    "Day Gain %", "Since Entry %", "From Peak %",
     "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W",
-    "RSI change 1H", "RSI change 4H", "RSI change 1D", "RSI change 1W",
-    "MFI 1H", "MFI 4H", "MFI 1D", "MFI 1W",
-    "Coinglass RSI 1H", "Coinglass RSI 4H", "Coinglass RSI 1D",
-    "Tracking since IST", "Source time IST", "Data status",
-    "Valid RSI cells", "Expected RSI cells", "RSI coverage %", "Missing coverage"]
+    "MFI 1D", "MFI 1W", "Tracking Since IST"
+]
+
+GAINER_HEADERS = [
+    "Rank", "Coin", "Exchange", "Market", "Price USDT", "Day Gain %",
+    "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "Gainer On"
+]
+
+
+def _pick_best_row(rows):
+    """Pick the single best exchange row per coin (prefer valid 1W + Futures + highest turnover)."""
+    def score(r):
+        m = r.get("metrics", {})
+        has_1w = 1 if m.get("1w", {}).get("rsi") is not None else 0
+        has_core = sum(1 for tf in ("1h", "4h", "1d") if m.get(tf, {}).get("rsi") is not None)
+        is_futures = 1 if r.get("market") == "futures" else 0
+        turnover = r.get("turnover") or 0
+        return (has_core, has_1w, is_futures, turnover)
+    return max(rows, key=score)
+
+
+def _dedupe_gainers(gainers):
+    """Collapse duplicate exchange rows into 1 clean row per coin, sorted by Day Gain % desc."""
+    grouped = {}
+    for r in gainers or []:
+        if not r.get("price"):
+            continue
+        grouped.setdefault(r["coin"], []).append(r)
+    deduped = []
+    for coin, items in grouped.items():
+        best = _pick_best_row(items)
+        exchanges = sorted({i.get("exchange", "") for i in items if i.get("exchange")})
+        deduped.append((best, ", ".join(exchanges)))
+    deduped.sort(key=lambda x: (-(x[0].get("day_gain") or -999), x[0]["coin"]))
+    return deduped
 
 
 def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=None, research=None):
     file = Path(file)
     file.parent.mkdir(parents=True, exist_ok=True)
     workbook = xlsxwriter.Workbook(file, {"strings_to_formulas": False, "strings_to_urls": False})
-    title = workbook.add_format({"font_name": "Arial", "font_size": 16, "bold": True, "font_color": "#18354F"})
-    body = workbook.add_format({"font_name": "Arial", "font_size": 10, "valign": "vcenter"})
-    decimal = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "0.0", "valign": "vcenter"})
-    price = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "0.############", "valign": "vcenter"})
-    scientific = workbook.add_format({"num_format": "0.000000E+00"})
-    amount = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "#,##0.00", "valign": "vcenter"})
-    volume = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "#,##0.0000", "valign": "vcenter"})
-    percent = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "0.00%;[Red]-0.00%;0.00%", "valign": "vcenter"})
-    date = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "dd-mmm-yyyy hh:mm:ss", "valign": "vcenter"})
-    header = workbook.add_format({"font_name": "Arial", "font_size": 10, "bold": True, "text_wrap": True, "valign": "vcenter", "align": "center", "font_color": "#FFFFFF", "bg_color": "#214C70"})
-    wrap = workbook.add_format({"font_name": "Arial", "font_size": 10, "text_wrap": True, "valign": "top"})
-    warning = workbook.add_format({"bg_color": "#FFF0C2", "font_color": "#704B00"})
-    priority = workbook.add_format({"bg_color": "#FCE3E3", "font_color": "#9F2020", "bold": True})
 
-    def sheet(name, heading, headers, rows, formats=None):
-        widths = {1: 32, 31: 48} if name == "RSI Watchlist" else {0: 48, 1: 110} if name in ("Data Status", "Research Method") else {}
+    title = workbook.add_format({"font_name": "Arial", "font_size": 15, "bold": True, "font_color": "#18354F"})
+    subtitle = workbook.add_format({"font_name": "Arial", "font_size": 10, "font_color": "#4A6075"})
+    body = workbook.add_format({"font_name": "Arial", "font_size": 10, "valign": "vcenter"})
+    bold_coin = workbook.add_format({"font_name": "Arial", "font_size": 10, "bold": True, "valign": "vcenter"})
+    decimal = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "0.0", "valign": "vcenter", "align": "right"})
+    price = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "0.########", "valign": "vcenter", "align": "right"})
+    scientific = workbook.add_format({"num_format": "0.000000E+00"})
+    volume = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "#,##0.00", "valign": "vcenter", "align": "right"})
+    percent = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "+0.00%;[Red]-0.00%;0.00%", "valign": "vcenter", "align": "right"})
+    date = workbook.add_format({"font_name": "Arial", "font_size": 10, "num_format": "dd-mmm hh:mm", "valign": "vcenter"})
+    header = workbook.add_format({"font_name": "Arial", "font_size": 10, "bold": True, "text_wrap": True, "valign": "vcenter", "align": "center", "font_color": "#FFFFFF", "bg_color": "#1B3B5A"})
+    wrap = workbook.add_format({"font_name": "Arial", "font_size": 10, "text_wrap": True, "valign": "vcenter"})
+    overbought = workbook.add_format({"bg_color": "#FFF0C2", "font_color": "#704B00", "bold": True})
+    weakening = workbook.add_format({"bg_color": "#FCE3E3", "font_color": "#9F2020", "bold": True})
+
+    def sheet(name, heading, headers, rows, formats=None, widths=None):
         ws = workbook.add_worksheet(name)
         ws.hide_gridlines(2)
         ws.set_default_row(22)
-        ws.set_column(0, len(headers) - 1, 18, body)
-        ws.set_column(0, 0, 15, body)
-        ws.write(1, 0, heading, title)
-        ws.write(2, 0, f"Scheduled IST: {snapshot.get('scheduled_ist','on demand')}   Scan start: {snapshot.get('scan_started_at',snapshot.get('captured_at','unavailable'))}", body)
-        ws.write(3, 0, f"Scan finished IST: {snapshot.get('scan_finished_at') or 'not recorded'}. Status: {snapshot.get('status','UNKNOWN')}. Prices: USDT.", body)
-        ws.write(4, 0, "Blank numbers mean unavailable (e.g. <16 weeks history for 1W RSI). Source times differ by row.", body)
-        ws.freeze_panes(7, 1)
+        ws.set_column(0, len(headers) - 1, 14, body)
+        ws.write(0, 0, heading, title)
+        ws.write(1, 0, f"Scheduled: {snapshot.get('scheduled_ist', 'on demand')}   |   Status: {snapshot.get('status', 'UNKNOWN')}   |   Prices in USDT (IST)", subtitle)
+        ws.freeze_panes(4, 1)
         columns = [{"header": label, "header_format": header, **({"format": formats[i]} if formats and formats[i] else {})} for i, label in enumerate(headers)]
         if formats:
             for row in rows:
                 for i, value in enumerate(row):
                     if formats[i] is date and isinstance(value, str):
-                        row[i] = datetime.fromisoformat(value).astimezone(IST).replace(tzinfo=None)
-        ws.add_table(6, 0, 6 + max(1, len(rows)), len(headers) - 1, {"name": "T_" + name.replace(" ", "_"),
-            "columns": columns, "data": rows if rows else [[None] * len(headers)], "style": "Table Style Medium 2"})
-        ws.set_row(6, 42, body)
+                        try:
+                            row[i] = datetime.fromisoformat(value).astimezone(IST).replace(tzinfo=None)
+                        except ValueError:
+                            pass
+        ws.add_table(3, 0, 3 + max(1, len(rows)), len(headers) - 1, {
+            "name": "T_" + name.replace(" ", "_"),
+            "columns": columns,
+            "data": rows if rows else [[None] * len(headers)],
+            "style": "Table Style Medium 2"
+        })
+        ws.set_row(3, 30, body)
         if formats:
             for i, fmt in enumerate(formats):
-                if fmt is date: ws.set_column(i, i, 29, body)
-                elif fmt in (price, amount, volume): ws.set_column(i, i, 24, body)
-                elif fmt is wrap: ws.set_column(i, i, widths.get(i, 36), body)
+                if fmt is date: ws.set_column(i, i, 18, body)
+                elif fmt is price: ws.set_column(i, i, 16, body)
+                elif fmt is wrap: ws.set_column(i, i, (widths or {}).get(i, 28), body)
                 if fmt is price:
-                    ws.conditional_format(7, i, 6 + max(1, len(rows)), i, {"type": "cell", "criteria": "between", "minimum": 1e-300, "maximum": 1e-10, "format": scientific})
-            for j, row in enumerate(rows):
-                lines = max([1] + [len(textwrap.wrap(str(v or ""), width=max(8, int(widths.get(i, 36) * .9)))) for i, v in enumerate(row) if formats[i] is wrap])
-                ws.set_row(7 + j, max(22, lines * 14 + 4))
+                    ws.conditional_format(4, i, 3 + max(1, len(rows)), i, {"type": "cell", "criteria": "between", "minimum": 1e-300, "maximum": 1e-7, "format": scientific})
+        if widths:
+            for col_idx, w in widths.items():
+                ws.set_column(col_idx, col_idx, w, formats[col_idx] if formats and col_idx < len(formats) else body)
         return ws
 
-    tfs = tuple(FRAMES)
-    rows = []
+    # 1. TAB 1: WATCHLIST (1 clean row per active tracked coin, BELOW 70 at top)
+    watch_rows = []
     for coin in snapshot.get("coins", []):
-        metrics = coin.get("metrics", {})
-        rsis = [metrics.get(tf, {}).get("rsi") for tf in tfs]
-        changes = [(metrics.get(tf, {}).get("rsi") - metrics.get(tf, {}).get("previous_rsi"))
-            if metrics.get(tf, {}).get("rsi") is not None and metrics.get(tf, {}).get("previous_rsi") is not None else None for tf in tfs]
-        cg = coin.get("coinglass", {})
-        rows.append([coin["symbol"], coin.get("name"), coin.get("priority"), coin.get("exchange"), coin.get("market"),
-            coin.get("price"), coin.get("day_gain"), coin.get("since_entry"), coin.get("peak"), coin.get("from_peak"),
-            *rsis, *changes, *[metrics.get(tf, {}).get("mfi") for tf in tfs],
-            *[cg.get("rsi_" + tf) for tf in ("1h", "4h", "1d")], coin.get("entered_at"), coin.get("updated_at"), coin.get("status"),
-            *[coin.get("coverage", {}).get(k) for k in ("valid", "expected", "ratio", "summary")]])
-    formats = [body] * len(HEADERS)
-    for col in (5, 8): formats[col] = price
-    for col in (6, 7, 9): formats[col] = percent
-    for col in range(10, 25): formats[col] = decimal
-    formats[25] = formats[26] = date
-    formats[2] = formats[27] = wrap
-    formats[1] = wrap
-    formats[30] = percent
-    formats[31] = wrap
-    ws = sheet("RSI Watchlist", "RSI watchlist (1H / 4H / 1D / 1W)", HEADERS, rows, formats)
-    ws.set_column(1, 1, 32, body)
-    ws.set_column(25, 26, 29, body)
-    ws.set_column(27, 27, 36, body)
-    ws.conditional_format(7, 10, max(7, 6 + len(rows)), 13, {"type": "cell", "criteria": "between", "minimum": 70, "maximum": 100, "format": warning})
-    ws.conditional_format(7, 2, max(7, 6 + len(rows)), 2, {"type": "text", "criteria": "containing", "value": "BELOW 70", "format": priority})
+        m = coin.get("metrics", {})
+        watch_rows.append([
+            coin["symbol"], coin.get("priority"), coin.get("exchange"), coin.get("market"),
+            coin.get("price"), coin.get("day_gain"), coin.get("since_entry"), coin.get("from_peak"),
+            m.get("1h", {}).get("rsi"), m.get("4h", {}).get("rsi"), m.get("1d", {}).get("rsi"), m.get("1w", {}).get("rsi"),
+            m.get("1d", {}).get("mfi"), m.get("1w", {}).get("mfi"), coin.get("entered_at")
+        ])
+    watch_formats = [bold_coin, wrap, body, body, price, percent, percent, percent, decimal, decimal, decimal, decimal, decimal, decimal, date]
+    ws_watch = sheet("Watchlist", "Active RSI Watchlist (1 Row / Coin — Weakening at Top)", WATCHLIST_HEADERS, watch_rows, watch_formats,
+                     widths={0: 12, 1: 28, 2: 12, 3: 10, 4: 15, 5: 13, 6: 14, 7: 13, 8: 10, 9: 10, 10: 10, 11: 10, 12: 10, 13: 10, 14: 18})
+    last_w = max(4, 3 + len(watch_rows))
+    ws_watch.conditional_format(4, 8, last_w, 11, {"type": "cell", "criteria": "between", "minimum": 70, "maximum": 100, "format": overbought})
+    ws_watch.conditional_format(4, 1, last_w, 1, {"type": "text", "criteria": "containing", "value": "BELOW 70", "format": weakening})
 
-    detail_headers = ["Coin", "Exchange", "Market", "Instrument", "Price USDT", "06:00 gain %", "Gainer rank", "24h turnover USDT",
-        "Status", "Captured IST", "Detail",
-        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W",
-        "MFI 1H", "MFI 4H", "MFI 1D", "MFI 1W",
-        "Baseline captured IST", "Coinglass RSI 1H", "Coinglass RSI 4H", "Coinglass RSI 1D"]
-    detail_formats = [body, body, body, body, price, percent, body, amount, body, date, wrap, *[decimal] * 8, date, *[decimal] * 3]
+    # 2. TAB 2: TOP GAINERS (Deduplicated: 1 single best-exchange row per coin!)
+    deduped = _dedupe_gainers(snapshot.get("gainers", []))
+    gainer_rows = []
+    for idx, (r, ex_list) in enumerate(deduped, 1):
+        m = r.get("metrics", {})
+        gainer_rows.append([
+            idx, r["coin"], r.get("exchange"), r.get("market"), r.get("price"), r.get("day_gain"),
+            m.get("1h", {}).get("rsi"), m.get("4h", {}).get("rsi"), m.get("1d", {}).get("rsi"), m.get("1w", {}).get("rsi"),
+            m.get("1d", {}).get("mfi"), ex_list
+        ])
+    gainer_formats = [body, bold_coin, body, body, price, percent, decimal, decimal, decimal, decimal, decimal, wrap]
+    ws_gain = sheet("Top Gainers", "Daily Top Gainers (Deduplicated — 1 Row / Coin)", GAINER_HEADERS, gainer_rows, gainer_formats,
+                    widths={0: 8, 1: 12, 2: 12, 3: 10, 4: 15, 5: 13, 6: 10, 7: 10, 8: 10, 9: 10, 10: 10, 11: 34})
+    last_g = max(4, 3 + len(gainer_rows))
+    ws_gain.conditional_format(4, 6, last_g, 9, {"type": "cell", "criteria": "between", "minimum": 70, "maximum": 100, "format": overbought})
 
-    def detail_rows(source):
-        return [[r.get(k) for k in ("coin", "exchange", "market", "symbol", "price", "day_gain", "rank", "turnover", "status", "captured_at")]
-            + [r.get("error") or r.get("fallback_reason") or r.get("indicator_status")]
-            + [r.get("metrics", {}).get(tf, {}).get(indicator) for indicator in ("rsi", "mfi") for tf in tfs]
-            + [r.get("baseline_at")]
-            + [r.get("coinglass", {}).get("rsi_" + tf) for tf in ("1h", "4h", "1d")] for r in source]
+    # 3. OPTIONAL TABS (only when /weeklycoin, /expand, or /research is explicitly requested)
+    if weekly is not None:
+        weekly_headers = ["Coin", "Weekly Stage", "Latest RSI 1W", "7D Peak RSI 1D", "Latest RSI 1D",
+            "Extreme (>=70) slots", "Weakening (<70) slots", "Observed slots", "Coverage %", "Gainer days / 7"]
+        weekly_formats = [bold_coin, body, decimal, decimal, decimal, body, body, body, percent, body]
+        ws_week = sheet("Weekly Coverage", "7-Day Extreme-to-Weakening Weekly Tracker", weekly_headers, weekly, weekly_formats,
+                        widths={0: 12, 1: 22, 2: 14, 3: 15, 4: 14, 5: 18, 6: 20, 7: 15, 8: 13, 9: 15})
+        last_wk = max(4, 3 + len(weekly))
+        ws_week.conditional_format(4, 1, last_wk, 1, {"type": "text", "criteria": "containing", "value": "EXTREME_WEAKENING", "format": weakening})
+        ws_week.conditional_format(4, 1, last_wk, 1, {"type": "text", "criteria": "containing", "value": "EXTREME_HOLDING", "format": overbought})
 
-    detail_sheet = sheet("Exchange Detail", "Exchange verification", detail_headers, detail_rows(snapshot.get("exchange_rows", [])), detail_formats)
-    detail_sheet.set_column(8, 8, 24, body)
-    sheet("Daily Gainers", "Positive gainers since 06:00 IST", detail_headers, detail_rows(snapshot.get("gainers", [])), detail_formats)
-
-    indicator_rows = []
-    for row in snapshot.get("exchange_rows", []):
-        for tf, values in row.get("metrics", {}).items():
-            last = (values.get("candles") or [{}])[-1]
-            indicator_rows.append([row["coin"], row["exchange"], row.get("market"), row.get("symbol"), tf,
-                values.get("rsi"), values.get("previous_rsi"), values.get("mfi"),
-                stamp(values["bar_open"]) if values.get("bar_open") is not None else None,
-                stamp(values["bar_close"]) if values.get("bar_close") is not None else None,
-                *[last.get(k) for k in ("o", "h", "l", "c", "v")], values.get("history_bars")])
-    sheet("Indicator Bars", "Completed-candle indicator details",
-        ["Coin", "Exchange", "Market", "Instrument", "Timeframe", "RSI", "Previous RSI", "MFI", "Bar open IST", "Bar close IST", "Open USDT", "High USDT", "Low USDT", "Close USDT", "Volume base units", "Warm-up bars"],
-        indicator_rows, [body] * 5 + [decimal] * 3 + [date] * 2 + [price] * 4 + [volume, body]).set_column(8, 9, 29, body)
-
-    sources = source_rows(snapshot.get("sources", {}))
-    source_sheet = sheet("Data Status", "Data and run status", ["Source / setting", "Result"], sources, [wrap, wrap])
-    source_sheet.set_column(0, 0, 48, wrap)
-    source_sheet.set_column(1, 1, 110, wrap)
-
-    if schedule is not None:
-        sheet("48 Slots", "Daily report slots", ["Slot", "Scheduled IST", "Snapshot status", "Delivery status"], schedule, [body, date, body, body]).set_column(1, 3, 32, body)
     if history is not None:
         sheet("Coin History", "Stored coin observations",
             ["Captured IST", "Coin", "Exchange", "Market", "Price USDT", "Day gain %",
              "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1H", "MFI 4H", "MFI 1D", "MFI 1W", "Status"],
-            history, [date, body, body, body, price, percent, *[decimal] * 8, body]).set_column(0, 0, 29, body)
-    if weekly is not None:
-        weekly_headers = ["Coin", "Weekly Stage", "Latest RSI 1W", "7D Peak RSI 1D", "Latest RSI 1D",
-            "Extreme (>=70) slots", "Weakening (<70) slots", "Observed valid slots", "Coverage %", "Gainer days / 7"]
-        weekly_formats = [body, body, decimal, decimal, decimal, body, body, body, percent, body]
-        weekly_sheet = sheet("Weekly Coverage", "Rolling 7-day extreme-to-weakening coverage", weekly_headers, weekly, weekly_formats)
-        weekly_sheet.set_column(1, 1, 24, body)
-        weekly_sheet.conditional_format(7, 1, max(7, 6 + len(weekly)), 1, {"type": "text", "criteria": "containing", "value": "EXTREME_WEAKENING", "format": priority})
-        weekly_sheet.conditional_format(7, 1, max(7, 6 + len(weekly)), 1, {"type": "text", "criteria": "containing", "value": "EXTREME_HOLDING", "format": warning})
+            history, [date, bold_coin, body, body, price, percent, *[decimal] * 8, body])
+
     if bars is not None:
         sheet("Observed OHLCV", "Observed completed candles",
-            ["Candle open IST", "Exchange", "Market", "Instrument", "Timeframe", "Open USDT", "High USDT", "Low USDT", "Close USDT", "Volume base units"],
-            bars, [date, body, body, body, body, *[price] * 4, volume]).set_column(0, 0, 29, body)
+            ["Candle open IST", "Exchange", "Market", "Instrument", "Timeframe", "Open USDT", "High USDT", "Low USDT", "Close USDT", "Volume"],
+            bars, [date, body, body, body, body, *[price] * 4, volume])
+
     if research is not None:
         cols = ["variant", "horizon", "entries", "observed", "not_mature", "missing", "mean_return", "median_return", "weekly_unknown_evaluations", "entry_sample_missing"]
         sheet("Research Summary", "Prospective variant comparison",
-            ["Variant", "Horizon", "Entries", "Observed outcomes", "Not mature", "Missing coverage", "Mean return %", "Median return %", "Weekly unknown evaluations", "Missing entry sample"],
+            ["Variant", "Horizon", "Entries", "Observed", "Not mature", "Missing", "Mean return %", "Median return %", "Weekly unknown", "Missing entry"],
             [[row.get(c) for c in cols] for row in research["summary"]], [wrap, body, *[body] * 4, percent, percent, body, body])
         outcomes = []
         for entry in research["entries"]:
@@ -162,9 +168,36 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
                 outcomes.append([entry["variant"], entry["coin"], entry["exchange"], entry["market"], entry["instrument"], entry["signal_at"], entry["entered_at"], entry["price"], horizon,
                     item["state"], item["return"], item["observed_at"], item["lag_seconds"], item["mae"], item["mfe"], item["max_drawdown"], item.get("path_complete")])
         sheet("Research Outcomes", "Source-matched forward returns",
-            ["Variant", "Coin", "Exchange", "Market", "Instrument", "Rule evaluated IST", "Entry reference IST", "Entry price USDT", "Horizon", "Outcome status", "Return %", "Outcome IST", "Horizon lag seconds", "Sampled MAE %", "Sampled MFE %", "Sampled max drawdown %", "Sample path complete"],
+            ["Variant", "Coin", "Exchange", "Market", "Instrument", "Rule evaluated IST", "Entry IST", "Entry price USDT", "Horizon", "Outcome", "Return %", "Outcome IST", "Lag sec", "MAE %", "MFE %", "Max DD %", "Path complete"],
             outcomes, [wrap, *[body] * 4, date, date, price, body, wrap, percent, date, body, percent, percent, percent, body])
-        sheet("Research Method", "Research definitions", ["Setting", "Definition"],
-            [["Method", research["method"]], ["Window days", research["window_days"]], ["Generated IST", research["generated_at"]]], [body, wrap]).set_column(1, 1, 110, wrap)
+
+    # 4. COMPACT SUMMARY TAB (replaces 55-row Data Status + 48 Slots noise!)
+    sources = snapshot.get("sources", {})
+    timing = sources.get("Scan timing", {}) if isinstance(sources.get("Scan timing"), dict) else {}
+    delivered = sum(1 for r in (schedule or []) if len(r) > 3 and r[3] == "DELIVERED")
+    missed = sum(1 for r in (schedule or []) if len(r) > 2 and r[2] == "MISSED")
+    ex_summary = []
+    for ex_name in ("Binance", "Bybit", "OKX", "Bitget", "Gate", "KuCoin"):
+        info = sources.get(ex_name, {})
+        if isinstance(info, dict):
+            errs = info.get("errors") or {}
+            if errs and (info.get("spot", 0) or info.get("futures", 0)):
+                ex_summary.append(f"{ex_name} (Spot fallback)")
+            elif errs:
+                ex_summary.append(f"{ex_name} (Blocked: {','.join(errs.values())})")
+            else:
+                ex_summary.append(f"{ex_name} (OK)")
+    summary_rows = [
+        ["Scheduled IST", snapshot.get("scheduled_ist", "on demand")],
+        ["Scan Start → Finish", f"{snapshot.get('scan_started_at', '')} → {snapshot.get('scan_finished_at', '')} ({timing.get('duration_seconds', '?')}s)"],
+        ["Status", snapshot.get("status", "UNKNOWN")],
+        ["06:00 Baseline", str(sources.get("06:00 baseline", "Unavailable"))],
+        ["Active Watchlist Coins", len(watch_rows)],
+        ["Unique Daily Top Gainers", len(gainer_rows)],
+        ["Exchanges", " | ".join(ex_summary) or "Unavailable"],
+        ["Today's Slots", f"Delivered: {delivered} | Missed: {missed}" if schedule is not None else "On demand"],
+    ]
+    sheet("Summary", "Scan Summary", ["Metric", "Value"], summary_rows, [bold_coin, wrap], widths={0: 26, 1: 90})
+
     workbook.close()
     return file
