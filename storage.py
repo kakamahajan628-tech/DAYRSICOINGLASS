@@ -69,13 +69,27 @@ class Store:
     def list(self, kind, after=0):
         return list(self.iter_records(kind,after=after))
 
-    def put_watch(self,key,payload):
-        constructor=sqlite_insert if self.engine.dialect.name=="sqlite" else pg_insert
-        statement=constructor(self.rows).values(kind="watch",key=key,payload=payload,updated=time.time(),lease=0)
-        statement=statement.on_conflict_do_update(index_elements=["kind","key"],
-            set_={"payload":payload,"updated":time.time()},
-            where=func.coalesce(self.rows.c.payload["suppressed"].as_boolean(),False)==False)
-        with self.engine.begin() as connection: return connection.execute(statement).rowcount==1
+    def put_many(self, kind, items):
+        if not items: return
+        constructor = sqlite_insert if self.engine.dialect.name == "sqlite" else pg_insert
+        now = time.time()
+        with self.engine.begin() as connection:
+            for key, payload in items:
+                statement = constructor(self.rows).values(kind=kind, key=str(key), payload=payload, updated=now, lease=0)
+                statement = statement.on_conflict_do_update(index_elements=["kind", "key"], set_={"payload": payload, "updated": now})
+                connection.execute(statement)
+
+    def put_watch(self, key, payload):
+        constructor = sqlite_insert if self.engine.dialect.name == "sqlite" else pg_insert
+        now = time.time()
+        with self.engine.begin() as connection:
+            existing = connection.execute(select(self.rows.c.payload).where(self.rows.c.kind == "watch", self.rows.c.key == str(key))).first()
+            if existing and isinstance(existing[0], dict) and existing[0].get("suppressed"):
+                return False
+            statement = constructor(self.rows).values(kind="watch", key=str(key), payload=payload, updated=now, lease=0)
+            statement = statement.on_conflict_do_update(index_elements=["kind", "key"], set_={"payload": payload, "updated": now})
+            connection.execute(statement)
+            return True
 
     def put_latest(self,payload):
         constructor=sqlite_insert if self.engine.dialect.name=="sqlite" else pg_insert
