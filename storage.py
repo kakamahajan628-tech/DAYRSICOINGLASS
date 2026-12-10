@@ -69,15 +69,32 @@ class Store:
     def list(self, kind, after=0):
         return list(self.iter_records(kind,after=after))
 
+    def get_many(self, kind, keys):
+        keys = [str(k) for k in set(keys) if k is not None]
+        if not keys: return {}
+        found = {}
+        with self.engine.connect() as connection:
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                stmt = select(self.rows.c.key, self.rows.c.payload).where(self.rows.c.kind == kind, self.rows.c.key.in_(chunk))
+                for k, p in connection.execute(stmt):
+                    found[k] = p
+        return found
+
     def put_many(self, kind, items):
         if not items: return
+        deduped = {str(k): p for k, p in items}
+        rows = [{"kind": kind, "key": k, "payload": p, "updated": time.time(), "lease": 0} for k, p in deduped.items()]
         constructor = sqlite_insert if self.engine.dialect.name == "sqlite" else pg_insert
-        now = time.time()
         with self.engine.begin() as connection:
-            for key, payload in items:
-                statement = constructor(self.rows).values(kind=kind, key=str(key), payload=payload, updated=now, lease=0)
-                statement = statement.on_conflict_do_update(index_elements=["kind", "key"], set_={"payload": payload, "updated": now})
-                connection.execute(statement)
+            for i in range(0, len(rows), 200):
+                batch = rows[i:i + 200]
+                stmt = constructor(self.rows).values(batch)
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["kind", "key"],
+                    set_={"payload": stmt.excluded.payload, "updated": stmt.excluded.updated}
+                )
+                connection.execute(stmt)
 
     def put_watch(self, key, payload):
         constructor = sqlite_insert if self.engine.dialect.name == "sqlite" else pg_insert
