@@ -1,3 +1,4 @@
+import os
 """Time, indicator and watchlist rules. No order execution."""
 from datetime import datetime, timedelta, timezone
 import math
@@ -88,22 +89,29 @@ def mfi(candles, length=14):
     return (100.0 if positive else None) if not negative else 100 - 100 / (1 + positive / negative)
 
 
-def indicators(candles, frame, now):
+def indicators(candles, frame, now, live=None):
+    if live is None:
+        live = os.getenv("LIVE_CANDLE_RSI", "true").lower() == "true"
     seconds = FRAMES[frame]
     offset = WEEK_OFFSET if frame == "1w" else 0
     min_bars = MIN_BARS[frame]
-    rows = sorted({r["t"]: r for r in candles if r["t"] + seconds <= now}.values(), key=lambda r: r["t"])
+    if live:
+        rows = sorted({r["t"]: r for r in candles if r["t"] <= now}.values(), key=lambda r: r["t"])
+    else:
+        rows = sorted({r["t"]: r for r in candles if r["t"] + seconds <= now}.values(), key=lambda r: r["t"])
     if len(rows) < min_bars:
         raise ValueError("INSUFFICIENT_CLOSED_HISTORY")
-    expected = bar_boundary(now, frame) - seconds
+    boundary = bar_boundary(now, frame)
+    expected_closed = boundary - seconds
     if frame == "1w":
-        # Some venues (e.g. Gate Futures 7d) align weekly bars to Thursday UTC instead of Monday UTC.
-        if not (now - seconds <= rows[-1]["t"] + seconds <= now):
+        max_age = 2 * seconds if live else seconds
+        if not (now - max_age <= rows[-1]["t"] <= now):
             raise ValueError("STALE_OR_MISALIGNED_CANDLE")
-    elif rows[-1]["t"] != expected:
+    elif live:
+        if rows[-1]["t"] not in (boundary, expected_closed):
+            raise ValueError("STALE_OR_MISALIGNED_CANDLE")
+    elif rows[-1]["t"] != expected_closed:
         raise ValueError("STALE_OR_MISALIGNED_CANDLE")
-    # Warm-up must be contiguous. Discard older bars before the last gap
-    # instead of failing when an older historical gap exists outside the recent window.
     gaps = [i for i in range(1, len(rows)) if rows[i]["t"] - rows[i - 1]["t"] != seconds]
     if gaps:
         rows = rows[gaps[-1]:]
@@ -117,4 +125,4 @@ def indicators(candles, frame, now):
     return {"rsi": rsi(closes), "previous_rsi": rsi(closes[:-1]), "mfi": mfi(rows),
             "bar_open": rows[-1]["t"], "bar_close": rows[-1]["t"] + seconds,
             "close": rows[-1]["c"], "high": rows[-1]["h"], "low": rows[-1]["l"],
-            "volume_base": rows[-1]["v"], "history_bars": len(rows), "candles": rows[-8:]}
+            "volume_base": rows[-1]["v"], "history_bars": len(rows), "live": live, "candles": rows[-8:]}
