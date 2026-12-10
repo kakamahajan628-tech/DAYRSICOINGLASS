@@ -69,32 +69,38 @@ class Engine:
         key = key or (self.store.get("meta","latest") or {}).get("key")
         return unpack(self.store.get("snapshot",key)) if key else None
 
-    def metrics(self, exchange, row, now):
+    def metrics(self, exchange, row, now, cache_map=None, pending_indicators=None, pending_bars=None):
         result, errors = {}, []
+        live_rsi = os.getenv("LIVE_CANDLE_RSI", "true").lower() == "true"
+        slot_bucket = int(now // 1800) * 1800
         for frame, duration in FRAMES.items():
-            key = "|".join((exchange.name,row["market"],row["symbol"],frame))
-            cache = self.store.get("indicator",key)
+            key = "|".join((exchange.name, row["market"], row["symbol"], frame))
+            cache = cache_map.get(key) if cache_map is not None else self.store.get("indicator", key)
             expected = bar_boundary(now, frame)
-            if cache and cache.get("bar_close") == expected:
+            cache_hit = (cache and cache.get("live_slot") == slot_bucket) if live_rsi else (cache and cache.get("bar_close") == expected)
+            if cache_hit:
                 if cache.get("rsi") is not None and cache.get("previous_rsi") is not None: result[frame] = cache
-                else: errors.append(frame+":UNDEFINED_RSI")
+                else: errors.append(frame + ":UNDEFINED_RSI")
                 continue
             if time.monotonic() >= self.deadline:
-                errors.append(frame+":SCAN_BUDGET_EXCEEDED")
+                errors.append(frame + ":SCAN_BUDGET_EXCEEDED")
                 continue
             try:
                 with self.call_lock: self.calls += 1
-                values = indicators(exchange.candles(row,frame,now),frame,now)
+                values = indicators(exchange.candles(row, frame, now), frame, now, live=live_rsi)
                 if values.get("rsi") is None or values.get("previous_rsi") is None: raise ValueError("UNDEFINED_RSI")
-                self.store.put("indicator",key,values)
+                if live_rsi: values["live_slot"] = slot_bucket
+                if pending_indicators is not None: pending_indicators.append((key, values))
+                else: self.store.put("indicator", key, values)
                 result[frame] = values
-                # Batch-write closed OHLCV bars in a single DB transaction (10x faster scans).
-                self.store.put_many("bar", [(key+"|"+str(bar["t"]), {"coin":row["coin"],"exchange":exchange.name,
-                    "market":row["market"],"symbol":row["symbol"],"frame":frame,**bar}) for bar in values["candles"]])
-                time.sleep(0.12)
+                bar_items = [(key + "|" + str(bar["t"]), {"coin": row["coin"], "exchange": exchange.name,
+                    "market": row["market"], "symbol": row["symbol"], "frame": frame, **bar}) for bar in values["candles"]]
+                if pending_bars is not None: pending_bars.extend(bar_items)
+                else: self.store.put_many("bar", bar_items)
+                time.sleep(0.05)
             except Exception as error:
-                errors.append(frame+":"+(str(error)[:90] if isinstance(error,ValueError) else type(error).__name__))
-        return result,errors
+                errors.append(frame + ":" + (str(error)[:90] if isinstance(error, ValueError) else type(error).__name__))
+        return result, errors
 
     def scan(self, schedule=None):
         start = time.time()
@@ -227,11 +233,24 @@ class Engine:
                     if row.get("price") and (symbol in watch or name in ranks.get(symbol,[])):
                         target=(symbol,name,row["market"],row["symbol"])
                         if target not in seen: tasks[name].append((target,row)); seen.add(target)
+            all_ind_keys = ["|".join((name, row["market"], row["symbol"], tf))
+                for name, items in tasks.items() for _, row in items for tf in FRAMES]
+            ind_cache = self.store.get_many("indicator", all_ind_keys)
+            pending_indicators, pending_bars = [], []
             def fetch_venue(name):
-                return [(target,self.metrics(exchanges[name],row,start)) for target,row in tasks[name]]
-            with ThreadPoolExecutor(max_workers=3,thread_name_prefix="candles") as pool:
-                venue_order=list(tasks); offset=int(info["scheduled"]//1800)%len(venue_order)
-                for batch in pool.map(fetch_venue,venue_order[offset:]+venue_order[:offset]): computed.update(batch)
+                local_ind, local_bars = [], []
+                out = [(target, self.metrics(exchanges[name], row, start, ind_cache, local_ind, local_bars)) for target, row in tasks[name]]
+                return out, local_ind, local_bars
+            with ThreadPoolExecutor(max_workers=5, thread_name_prefix="candles") as pool:
+                venue_order = [n for n in tasks if tasks[n]]
+                if venue_order:
+                    offset = int(info["scheduled"] // 1800) % len(venue_order)
+                    for batch, l_ind, l_bars in pool.map(fetch_venue, venue_order[offset:] + venue_order[:offset]):
+                        computed.update(batch)
+                        pending_indicators.extend(l_ind)
+                        pending_bars.extend(l_bars)
+            self.store.put_many("indicator", pending_indicators)
+            self.store.put_many("bar", pending_bars)
             entry_attempts=retained_attempts=0
             # Existing coins are measured before new admissions, even outside today's top500.
             for symbol in sorted(set(watch)|set(ranks),key=lambda s:(s not in watch,s)):
@@ -259,80 +278,85 @@ class Engine:
                         if not self.store.put_watch(symbol,record): continue
                         watch[symbol] = record
                         break
-            for symbol,record in sorted(watch.items()):
-                if not self.store.renew("scan",120): raise ValueError("SCAN_LEASE_LOST")
+            latest_watch_db = self.store.get_many("watch", list(watch))
+            watch_updates = []
+            for symbol, record in sorted(watch.items()):
+                if (latest_watch_db.get(symbol) or {}).get("suppressed"): continue
                 name = record["exchange"]
-                row = dict(exchanges[name].select(symbol,(record["market"],record["instrument"])))
-                baseline_row = selected.get((symbol,name),{})
-                base_key = "|".join((name,record["market"],record["instrument"]))
-                base = (baseline or {}).get("prices",{}).get(base_key)
-                row["day_gain"] = row["price"]/base["price"]-1 if base and row.get("price") else None
+                row = dict(exchanges[name].select(symbol, (record["market"], record["instrument"])))
+                baseline_row = selected.get((symbol, name), {})
+                base_key = "|".join((name, record["market"], record["instrument"]))
+                base = (baseline or {}).get("prices", {}).get(base_key)
+                row["day_gain"] = row["price"] / base["price"] - 1 if base and row.get("price") else None
                 if row.get("symbol") == baseline_row.get("symbol") and row.get("market") == baseline_row.get("market"):
                     row["rank"] = baseline_row.get("rank")
-                metric,errors = computed.get((symbol,name,record["market"],record["instrument"]),({},["RULE_SOURCE_UNAVAILABLE"]))
+                metric, errors = computed.get((symbol, name, record["market"], record["instrument"]), ({}, ["RULE_SOURCE_UNAVAILABLE"]))
                 price = row.get("price")
-                if price: record["peak"] = max(record["peak"],price)
-                current = {tf:metric.get(tf,{}).get("rsi") for tf in FRAMES}
-                breaks = crosses(record.get("previous_rsi",{}),current)
+                if price: record["peak"] = max(record["peak"], price)
+                current = {tf: metric.get(tf, {}).get("rsi") for tf in FRAMES}
+                breaks = crosses(record.get("previous_rsi", {}), current)
                 if breaks: record["below70_since"] = stamp(start)
-                # Missing data does not erase the last known RSI used to detect the next crossing.
-                for tf,value in current.items():
-                    if value is not None: record.setdefault("previous_rsi",{})[tf] = value
-                below = [tf for tf,value in current.items() if value is not None and value<70]
-                stale_below=[tf for tf,value in current.items() if value is None and record.get("previous_rsi",{}).get(tf,100)<70]
-                priority = ("BELOW 70: "+",".join(below)) if below else "TRACKING"
+                for tf, value in current.items():
+                    if value is not None: record.setdefault("previous_rsi", {})[tf] = value
+                below = [tf for tf, value in current.items() if value is not None and value < 70]
+                stale_below = [tf for tf, value in current.items() if value is None and record.get("previous_rsi", {}).get(tf, 100) < 70]
+                priority = ("BELOW 70: " + ",".join(below)) if below else "TRACKING"
                 if stale_below:
-                    priority=(priority if below else "BELOW 70")+" (last valid: "+",".join(stale_below)+")"
-                if breaks: priority = "NEW "+priority
-                coin = {**record,"price":price,"day_gain":row.get("day_gain"),"metrics":metric,"coinglass":cg.get(symbol,{}),
-                    "since_entry":price/record["entry_price"]-1 if price else None,"from_peak":price/record["peak"]-1 if price else None,
-                    "updated_at":row.get("captured_at"),"priority":priority,"gainer_exchanges":ranks.get(symbol,[]),
-                    "status":"OK" if all(tf in metric for tf in RULE_FRAMES) and not [e for e in errors if not e.startswith("1w:")] and price else "PARTIAL: "+";".join([e for e in errors if not e.startswith("1w:")] or [row.get("status","MISSING")])}
-                # A delete issued while this scan was fetching takes precedence.
-                if (self.store.get("watch",symbol) or {}).get("suppressed"): continue
-                if not self.store.put_watch(symbol,record): continue
+                    priority = (priority if below else "BELOW 70") + " (last valid: " + ",".join(stale_below) + ")"
+                if breaks: priority = "NEW " + priority
+                coin = {**record, "price": price, "day_gain": row.get("day_gain"), "metrics": metric, "coinglass": cg.get(symbol, {}),
+                    "since_entry": price / record["entry_price"] - 1 if price else None, "from_peak": price / record["peak"] - 1 if price else None,
+                    "updated_at": row.get("captured_at"), "priority": priority, "gainer_exchanges": ranks.get(symbol, []),
+                    "status": "OK" if all(tf in metric for tf in RULE_FRAMES) and not [e for e in errors if not e.startswith("1w:")] and price else "PARTIAL: " + ";".join([e for e in errors if not e.startswith("1w:")] or [row.get("status", "MISSING")])}
+                watch_updates.append((symbol, record))
                 snapshot["coins"].append(coin)
-                self.store.put("observation",key+"|"+symbol,pack({**coin,"epoch":start,"slot":key,"scheduled":info["scheduled"],"day":info["day"]}))
-            # Verify every daily-gainer candidate on all six exchanges as well.
-            for symbol in sorted(set(watch)|set(ranks)):
+            self.store.put_many("watch", watch_updates)
+            for symbol in sorted(set(watch) | set(ranks)):
                 for exchange_name in EXCHANGES:
-                    detail = dict(selected[(symbol,exchange_name)])
-                    detail["coinglass"] = cg.get(symbol,{})
-                    if detail.get("price") and (symbol in watch or exchange_name in ranks.get(symbol,[])):
-                        values,detail_errors = computed.get((symbol,exchange_name,detail["market"],detail["symbol"]),(None,None))
-                        if values is None: values,detail_errors = {},["NOT_REQUESTED"]
+                    detail = dict(selected[(symbol, exchange_name)])
+                    detail["coinglass"] = cg.get(symbol, {})
+                    if detail.get("price") and (symbol in watch or exchange_name in ranks.get(symbol, [])):
+                        values, detail_errors = computed.get((symbol, exchange_name, detail["market"], detail["symbol"]), (None, None))
+                        if values is None: values, detail_errors = {}, ["NOT_REQUESTED"]
                         detail["metrics"] = values
                         if detail_errors: detail["error"] = ";".join(detail_errors)
                         core_errors = [e for e in (detail_errors or []) if not e.startswith("1w:")]
-                        detail["indicator_status"]="VALID" if all(tf in values for tf in RULE_FRAMES) and not core_errors else "INCOMPLETE"
+                        detail["indicator_status"] = "VALID" if all(tf in values for tf in RULE_FRAMES) and not core_errors else "INCOMPLETE"
                     else:
-                        detail["indicator_status"]=("NOT_REQUESTED_RANK_GT_15" if detail.get("rank",0)>self.top_n else
-                            "NOT_REQUESTED_BASELINE_MISSING" if detail.get("day_gain") is None else "NOT_REQUESTED_NOT_POSITIVE_GAINER") if detail.get("price") else detail.get("status","MISSING")
+                        detail["indicator_status"] = ("NOT_REQUESTED_RANK_GT_15" if detail.get("rank", 0) > self.top_n else
+                            "NOT_REQUESTED_BASELINE_MISSING" if detail.get("day_gain") is None else "NOT_REQUESTED_NOT_POSITIVE_GAINER") if detail.get("price") else detail.get("status", "MISSING")
                     snapshot["exchange_rows"].append(detail)
+            obs_batch = []
             for coin in snapshot["coins"]:
-                coin["coverage"]=coverage([r for r in snapshot["exchange_rows"] if r["coin"]==coin["symbol"]])
-                self.store.put("observation",key+"|"+coin["symbol"],pack({**coin,"epoch":start,"slot":key,"scheduled":info["scheduled"],"day":info["day"]}))
-            # Prospective candidate history includes failed rules. It is not a
-            # reconstruction of old CMC universes or old top-gainer rankings.
+                coin["coverage"] = coverage([r for r in snapshot["exchange_rows"] if r["coin"] == coin["symbol"]])
+                obs_batch.append((key + "|" + coin["symbol"], pack({**coin, "epoch": start, "slot": key, "scheduled": info["scheduled"], "day": info["day"]})))
+            self.store.put_many("observation", obs_batch)
+            cand_batch, track_batch = [], []
             for detail in snapshot["exchange_rows"]:
-                if detail.get("rank",999999)<=self.top_n and detail.get("price"):
-                    self.store.put("candidate",key+"|"+detail["coin"]+"|"+detail["exchange"],
-                        pack({**{k:detail.get(k) for k in ("coin","exchange","market","symbol","price","rank","captured_at","error")},
-                            "metrics":{tf:{k:m.get(k) for k in ("rsi","previous_rsi")} for tf,m in detail.get("metrics",{}).items()},
-                            "epoch":start,"evaluated_at":stamp(),"scheduled":info["scheduled"],"day":info["day"]}))
-                    identity="|".join((detail["coin"],detail["exchange"],detail["market"],detail["symbol"]))
-                    track={k:detail[k] for k in ("coin","exchange","market","symbol")}
-                    self.store.put("research_track",identity,track)
-                    research_tracks[identity]=track
-            for identity,track in research_tracks.items():
-                row=exchanges[track["exchange"]].select(track["coin"],(track["market"],track["symbol"]))
+                if detail.get("rank", 999999) <= self.top_n and detail.get("price"):
+                    cand_batch.append((key + "|" + detail["coin"] + "|" + detail["exchange"],
+                        pack({**{k: detail.get(k) for k in ("coin", "exchange", "market", "symbol", "price", "rank", "captured_at", "error")},
+                            "metrics": {tf: {k: m.get(k) for k in ("rsi", "previous_rsi")} for tf, m in detail.get("metrics", {}).items()},
+                            "epoch": start, "evaluated_at": stamp(), "scheduled": info["scheduled"], "day": info["day"]})))
+                    identity = "|".join((detail["coin"], detail["exchange"], detail["market"], detail["symbol"]))
+                    track = {k: detail[k] for k in ("coin", "exchange", "market", "symbol")}
+                    track_batch.append((identity, track))
+                    research_tracks[identity] = track
+            self.store.put_many("candidate", cand_batch)
+            self.store.put_many("research_track", track_batch)
+            from datetime import datetime
+            rday_keys = [identity + "|" + info["day"] for identity in research_tracks]
+            existing_rday = self.store.get_many("research_day", rday_keys)
+            rday_batch = []
+            for identity, track in research_tracks.items():
+                row = exchanges[track["exchange"]].select(track["coin"], (track["market"], track["symbol"]))
                 if row.get("price"):
-                    from datetime import datetime
-                    source_epoch=datetime.fromisoformat(row["captured_at"]).timestamp()
-                    daily_key=identity+"|"+info["day"]
-                    previous=unpack(self.store.get("research_day",daily_key)) or {**track,"samples":{}}
-                    previous["samples"][key]=[source_epoch,row["price"]]
-                    self.store.put("research_day",daily_key,pack(previous))
+                    source_epoch = datetime.fromisoformat(row["captured_at"]).timestamp()
+                    daily_key = identity + "|" + info["day"]
+                    previous = unpack(existing_rday.get(daily_key)) or {**track, "samples": {}}
+                    previous["samples"][key] = [source_epoch, row["price"]]
+                    rday_batch.append((daily_key, pack(previous)))
+            self.store.put_many("research_day", rday_batch)
             snapshot["gainers"] = [r for r in snapshot["exchange_rows"] if r.get("rank",999999)<=self.top_n]
             snapshot["sources"]["Candidate evaluation"] = {"verified_universe_coins":len(eligible),"positive_top_gainer_coins":len(ranks),
                 "entry_rule_attempts":entry_attempts,"retained_rule_attempts":retained_attempts,
