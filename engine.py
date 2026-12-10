@@ -20,7 +20,10 @@ def pack(value):
 
 
 def unpack(value):
-    return json.loads(zlib.decompress(base64.b64decode(value["zlib_base64"]))) if value else None
+    if not value: return None
+    if isinstance(value, dict) and "zlib_base64" in value:
+        return json.loads(zlib.decompress(base64.b64decode(value["zlib_base64"])))
+    return value
 
 
 def parse_command(text):
@@ -46,6 +49,8 @@ class Engine:
         self.deadline = 0
         self.calls = 0
         self.call_lock=threading.Lock()
+        self._baseline_cache = {}
+        self._universe_cache = None
 
     def status(self):
         latest = self.store.get("meta","latest")
@@ -89,14 +94,17 @@ class Engine:
                 with self.call_lock: self.calls += 1
                 values = indicators(exchange.candles(row, frame, now), frame, now, live=live_rsi)
                 if values.get("rsi") is None or values.get("previous_rsi") is None: raise ValueError("UNDEFINED_RSI")
+                candles_tail = values.pop("candles", [])
                 if live_rsi: values["live_slot"] = slot_bucket
-                if pending_indicators is not None: pending_indicators.append((key, values))
-                else: self.store.put("indicator", key, values)
+                if not live_rsi:
+                    if pending_indicators is not None: pending_indicators.append((key, values))
+                    else: self.store.put("indicator", key, values)
                 result[frame] = values
-                bar_items = [(key + "|" + str(bar["t"]), {"coin": row["coin"], "exchange": exchange.name,
-                    "market": row["market"], "symbol": row["symbol"], "frame": frame, **bar}) for bar in values["candles"]]
-                if pending_bars is not None: pending_bars.extend(bar_items)
-                else: self.store.put_many("bar", bar_items)
+                if os.getenv("STORE_BARS", "false").lower() == "true" and candles_tail:
+                    bar_items = [(key + "|" + str(bar["t"]), {"coin": row["coin"], "exchange": exchange.name,
+                        "market": row["market"], "symbol": row["symbol"], "frame": frame, **bar}) for bar in candles_tail[-2:]]
+                    if pending_bars is not None: pending_bars.extend(bar_items)
+                    else: self.store.put_many("bar", bar_items)
                 time.sleep(0.05)
             except Exception as error:
                 errors.append(frame + ":" + (str(error)[:90] if isinstance(error, ValueError) else type(error).__name__))
@@ -129,7 +137,11 @@ class Engine:
             exchanges = self.market_loader()
             if not self.store.renew("scan",120): raise ValueError("SCAN_LEASE_LOST")
             for exchange in exchanges.values(): exchange.deadline=self.deadline
-            baseline = self.store.get("baseline",info["day"])
+            baseline = self._baseline_cache.get(info["day"])
+            if baseline is None:
+                raw_base = self.store.get("baseline",info["day"])
+                baseline = unpack(raw_base) if raw_base else None
+                if baseline: self._baseline_cache = {info["day"]: baseline}
             if baseline is None:
                 is_exact_open = info["slot"] == 1 and start-info["scheduled"] <= 300
                 prices = {}
@@ -144,14 +156,22 @@ class Engine:
                         if is_exact_open else "Fallback baseline captured at "+stamp(start)+" IST (06:00 window missed); gains measured from this anchor")
                     baseline = {"prices":prices,"captured_at":stamp(start),"scheduled_ist":info["scheduled_ist"],
                         "fallback":not is_exact_open,"policy":policy}
-                    self.store.put("baseline",info["day"],baseline)
+                    self.store.put("baseline",info["day"],pack(baseline))
+                    self._baseline_cache = {info["day"]: baseline}
             snapshot["sources"]["06:00 baseline"] = baseline.get("policy") if baseline else "MISSING: no exchange ticker prices available for baseline"
-            universe = self.store.get("meta","universe")
-            refresh_state=self.store.get("meta","cmc_refresh",{})
+            if self._universe_cache and start - self._universe_cache[0] < 21600 and info["slot"] != 1:
+                universe = self._universe_cache[1]
+                refresh_state = {}
+            else:
+                universe = self.store.get("meta","universe")
+                refresh_state=self.store.get("meta","cmc_refresh",{})
+                if universe and not refresh_state.get("failed"):
+                    self._universe_cache = (start, universe)
             if universe is None or start-universe["epoch"] >= 86400 or info["slot"] == 1 or refresh_state.get("failed"):
                 try:
                     universe = self.browser.universe()
                     self.store.put("meta","universe",universe)
+                    self._universe_cache = (start, universe)
                     self.store.put("meta","cmc_refresh",{"failed":False,"attempted_at":stamp(start)})
                 except Exception as error:
                     snapshot["sources"]["CMC refresh"] = type(error).__name__+": "+str(error)[:150]
@@ -233,9 +253,10 @@ class Engine:
                     if row.get("price") and (symbol in watch or name in ranks.get(symbol,[])):
                         target=(symbol,name,row["market"],row["symbol"])
                         if target not in seen: tasks[name].append((target,row)); seen.add(target)
+            live_rsi = os.getenv("LIVE_CANDLE_RSI", "true").lower() == "true"
             all_ind_keys = ["|".join((name, row["market"], row["symbol"], tf))
                 for name, items in tasks.items() for _, row in items for tf in FRAMES]
-            ind_cache = self.store.get_many("indicator", all_ind_keys)
+            ind_cache = {} if live_rsi else self.store.get_many("indicator", all_ind_keys)
             pending_indicators, pending_bars = [], []
             def fetch_venue(name):
                 local_ind, local_bars = [], []
@@ -249,8 +270,8 @@ class Engine:
                         computed.update(batch)
                         pending_indicators.extend(l_ind)
                         pending_bars.extend(l_bars)
-            self.store.put_many("indicator", pending_indicators)
-            self.store.put_many("bar", pending_bars)
+            if pending_indicators: self.store.put_many("indicator", pending_indicators)
+            if pending_bars: self.store.put_many("bar", pending_bars)
             entry_attempts=retained_attempts=0
             # Existing coins are measured before new admissions, even outside today's top500.
             for symbol in sorted(set(watch)|set(ranks),key=lambda s:(s not in watch,s)):
