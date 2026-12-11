@@ -1,243 +1,511 @@
-"""Visual, color-highlighted one-view trader XLSX renderer (Coinglass-style heatmap)."""
+"""Clean, one-view Pro Trader Excel report generator (single-green heatmap + error-only Tab 3)."""
 from datetime import datetime
-from pathlib import Path
+from zoneinfo import ZoneInfo
 import xlsxwriter
-from domain import IST
+from domain import EXCHANGES, FRAMES
 
-WATCHLIST_HEADERS = [
-    "Coin", "Signal", "Source", "Price USDT",
-    "Day %", "Entry %", "Peak %",
-    "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W",
-    "MFI 1D", "MFI 1W", "Since IST"
-]
+IST = ZoneInfo("Asia/Kolkata")
+EXCHANGE_PRIORITY = {"Binance": 0, "OKX": 1, "Gate": 2, "Bitget": 3, "KuCoin": 4, "Bybit": 5}
 
-GAINER_HEADERS = [
-    "#", "Coin", "Source", "Price USDT", "Day %",
-    "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W",
-    "MFI 1D", "Gainer On"
-]
+
+def _short_source(exchange, market):
+    m = "Fut" if str(market or "").lower() == "futures" else "Spot"
+    return f"{exchange or '?'} {m}"
 
 
 def _pick_best_row(rows):
     def score(r):
-        m = r.get("metrics", {})
-        has_1w = 1 if m.get("1w", {}).get("rsi") is not None else 0
-        has_core = sum(1 for tf in ("1h", "4h", "1d") if m.get(tf, {}).get("rsi") is not None)
-        is_futures = 1 if r.get("market") == "futures" else 0
-        turnover = r.get("turnover") or 0
-        return (has_core, has_1w, is_futures, turnover)
-    return max(rows, key=score)
+        m = r.get("metrics") or {}
+        has_1w = 1 if (m.get("1w") or {}).get("rsi") is not None else 0
+        has_1d = 1 if (m.get("1d") or {}).get("rsi") is not None else 0
+        is_fut = 1 if r.get("market") == "futures" else 0
+        ex_pri = EXCHANGE_PRIORITY.get(r.get("exchange"), 99)
+        return (-has_1w, -has_1d, -is_fut, ex_pri)
+    return min(rows, key=score)
 
 
 def _dedupe_gainers(gainers):
     grouped = {}
     for r in gainers or []:
-        if not r.get("price"):
+        coin = r.get("coin")
+        if not coin:
             continue
-        grouped.setdefault(r["coin"], []).append(r)
-    deduped = []
-    for coin, items in grouped.items():
-        best = _pick_best_row(items)
-        exchanges = sorted({i.get("exchange", "") for i in items if i.get("exchange")})
-        deduped.append((best, ", ".join(exchanges)))
-    deduped.sort(key=lambda x: (-(x[0].get("day_gain") or -999), x[0]["coin"]))
-    return deduped
+        grouped.setdefault(coin, []).append(r)
+    out = []
+    for coin, rows in grouped.items():
+        best = dict(_pick_best_row(rows))
+        best["gainer_exchanges"] = sorted({r.get("exchange") for r in rows if r.get("exchange")})
+        best["max_gain"] = max(
+            (r.get("day_gain") for r in rows if r.get("day_gain") is not None),
+            default=best.get("day_gain"),
+        )
+        # Borrow best non-null turnover & funding_rate across venues for the same coin.
+        if best.get("turnover") is None:
+            best["turnover"] = max((r.get("turnover") for r in rows if r.get("turnover") is not None), default=None)
+        if best.get("funding_rate") is None:
+            best["funding_rate"] = next((r.get("funding_rate") for r in rows if r.get("funding_rate") is not None), None)
+        out.append(best)
+    out.sort(key=lambda r: (-(r.get("max_gain") if r.get("max_gain") is not None else -999), r.get("coin", "")))
+    return out
 
 
-def _short_source(exchange, market):
-    mkt = "Fut" if market == "futures" else "Spot" if market == "spot" else ""
-    return f"{exchange or ''} {mkt}".strip()
+def _fmt_vol(val):
+    if val is None:
+        return "-"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "-"
+    if v >= 1e9:
+        return f"${v/1e9:.2f}B"
+    if v >= 1e6:
+        return f"${v/1e6:.1f}M"
+    if v >= 1e3:
+        return f"${v/1e3:.0f}K"
+    return f"${v:.0f}"
+
+
+def _fmt_age(entered_at, now_epoch):
+    if not entered_at or not now_epoch:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(str(entered_at))
+        secs = max(0, int(float(now_epoch) - dt.timestamp()))
+        if secs < 3600:
+            return f"{max(1, secs // 60)}m"
+        if secs < 86400:
+            return f"{secs // 3600}h"
+        return f"{secs // 86400}d"
+    except Exception:
+        return "-"
+
+
+def _setup_tag(metrics):
+    r1h = (metrics.get("1h") or {}).get("rsi")
+    r4h = (metrics.get("4h") or {}).get("rsi")
+    r1d = (metrics.get("1d") or {}).get("rsi")
+    r1w = (metrics.get("1w") or {}).get("rsi")
+    macro_hot = (r1d is not None and r1d >= 70) or (r1w is not None and r1w >= 70)
+    short_cool = (r1h is not None and r1h < 70) or (r4h is not None and r4h < 70)
+    local_hot = (r1h is not None and r1h >= 70) or (r4h is not None and r4h >= 70)
+    if macro_hot and short_cool:
+        return "SHORT WATCH", 0
+    if macro_hot:
+        return "PEAK HEAT", 1
+    if local_hot:
+        return "LOCAL HEAT", 2
+    return "COOLED", 3
+
+
+def _rsi_arrow_str(m):
+    if not m or m.get("rsi") is None:
+        return None, None
+    val = float(m["rsi"])
+    prev = m.get("previous_rsi")
+    arrow = ""
+    if prev is not None:
+        diff = val - float(prev)
+        if diff >= 0.3:
+            arrow = " ↑"
+        elif diff <= -0.3:
+            arrow = " ↓"
+    return f"{val:.1f}{arrow}", val
 
 
 def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=None, research=None):
-    file = Path(file)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    wb = xlsxwriter.Workbook(file, {"strings_to_formulas": False, "strings_to_urls": False})
+    wb = xlsxwriter.Workbook(str(file), {"nan_inf_to_errors": True})
 
-    # Base typography & clean modern palette (Dark Slate header + soft borders)
-    border_props = {"border": 1, "border_color": "#E2E8F0"}
-    title_fmt = wb.add_format({"font_name": "Arial", "font_size": 14, "bold": True, "font_color": "#FFFFFF", "bg_color": "#0F172A", "valign": "vcenter", "indent": 1})
-    kpi_fmt = wb.add_format({"font_name": "Arial", "font_size": 10, "bold": True, "font_color": "#1E293B", "bg_color": "#E2E8F0", "valign": "vcenter", "indent": 1})
-    header_fmt = wb.add_format({"font_name": "Arial", "font_size": 10, "bold": True, "text_wrap": True, "valign": "vcenter", "align": "center", "font_color": "#FFFFFF", "bg_color": "#1E3A5F", "border": 1, "border_color": "#334155"})
+    # === REFINED PALETTE (STRICTLY ONE SINGLE GREEN SHADE: #DCFCE7 / #166534) ===
+    FONT = "Calibri"
+    NAVY = "#0F172A"
+    SLATE = "#1E293B"
+    SUB_BG = "#F1F5F9"
+    ZEBRA = "#F8FAFC"
+    BORDER = "#E2E8F0"
+    TEXT_DARK = "#0F172A"
+    TEXT_MUTED = "#64748B"
 
-    body = wb.add_format({"font_name": "Arial", "font_size": 10, "valign": "vcenter", "font_color": "#0F172A", **border_props})
-    center = wb.add_format({"font_name": "Arial", "font_size": 10, "valign": "vcenter", "align": "center", "font_color": "#334155", **border_props})
-    bold_coin = wb.add_format({"font_name": "Arial", "font_size": 10, "bold": True, "valign": "vcenter", "font_color": "#0F172A", "bg_color": "#F8FAFC", **border_props})
-    decimal = wb.add_format({"font_name": "Arial", "font_size": 10, "num_format": "0.0", "valign": "vcenter", "align": "center", "font_color": "#0F172A", **border_props})
-    price = wb.add_format({"font_name": "Arial", "font_size": 10, "num_format": "0.######", "valign": "vcenter", "align": "right", "font_color": "#0F172A", **border_props})
-    scientific = wb.add_format({"num_format": "0.00E+00"})
-    volume = wb.add_format({"font_name": "Arial", "font_size": 10, "num_format": "#,##0.00", "valign": "vcenter", "align": "right", **border_props})
-    percent = wb.add_format({"font_name": "Arial", "font_size": 10, "num_format": "+0.0%;-0.0%;0.0%", "valign": "vcenter", "align": "right", "bold": True, **border_props})
-    date = wb.add_format({"font_name": "Arial", "font_size": 9, "num_format": "dd-mmm hh:mm", "valign": "vcenter", "align": "center", "font_color": "#475569", **border_props})
-    wrap = wb.add_format({"font_name": "Arial", "font_size": 9, "text_wrap": True, "valign": "vcenter", **border_props})
+    RED_BG, RED_FG = "#FEE2E2", "#991B1B"
+    AMB_BG, AMB_FG = "#FEF3C7", "#92400E"
+    GRN_BG, GRN_FG = "#DCFCE7", "#166534"  # ONLY GREEN SHADE IN ENTIRE WORKBOOK
+    COOL_BG, COOL_FG = "#E2E8F0", "#475569"
 
-    # Heatmap conditional formats (Coinglass-style instant glance colors)
-    rsi_extreme = wb.add_format({"bg_color": "#FCA5A5", "font_color": "#7F1D1D", "bold": True})   # >= 80 (Extreme Overbought)
-    rsi_high = wb.add_format({"bg_color": "#FDE68A", "font_color": "#78350F", "bold": True})      # 70..79.9 (Overbought)
-    rsi_low = wb.add_format({"bg_color": "#BBF7D0", "font_color": "#14532D", "bold": True})       # < 40 (Oversold)
+    def F(**kw):
+        base = {"font_name": FONT, "font_size": 10, "valign": "vcenter", "border": 1, "border_color": BORDER}
+        base.update(kw)
+        return wb.add_format(base)
 
-    pct_strong_pos = wb.add_format({"bg_color": "#BBF7D0", "font_color": "#14532D", "bold": True}) # >= +10%
-    pct_pos = wb.add_format({"bg_color": "#DCFCE7", "font_color": "#166534"})                      # 0..+10%
-    pct_neg = wb.add_format({"bg_color": "#FEE2E2", "font_color": "#991B1B"})                      # < 0%
+    fmt_title = wb.add_format({"font_name": FONT, "font_size": 13, "bold": True, "font_color": "#FFFFFF", "bg_color": NAVY, "valign": "vcenter", "indent": 1})
+    fmt_kpi = wb.add_format({"font_name": FONT, "font_size": 9.5, "bold": True, "font_color": "#334155", "bg_color": SUB_BG, "valign": "vcenter", "indent": 1, "bottom": 2, "bottom_color": "#CBD5E1"})
+    fmt_hdr = wb.add_format({"font_name": FONT, "font_size": 10, "bold": True, "font_color": "#FFFFFF", "bg_color": SLATE, "align": "center", "valign": "vcenter", "border": 1, "border_color": "#334155"})
 
-    sig_new = wb.add_format({"bg_color": "#FCA5A5", "font_color": "#7F1D1D", "bold": True})        # NEW BELOW 70
-    sig_below = wb.add_format({"bg_color": "#FEE2E2", "font_color": "#991B1B", "bold": True})      # BELOW 70 / EXTREME_WEAKENING
-    sig_track = wb.add_format({"bg_color": "#DBEAFE", "font_color": "#1E40AF", "bold": True})      # TRACKING
-    sig_hold = wb.add_format({"bg_color": "#FDE68A", "font_color": "#78350F", "bold": True})       # EXTREME_HOLDING
+    # Neutral & Zebra base formats
+    def pair(extra):
+        opts = {"font_color": TEXT_DARK, **extra}
+        return (F(bg_color="#FFFFFF", **opts), F(bg_color=ZEBRA, **opts))
 
-    def apply_rsi_heatmap(ws, first_row, last_row, first_col, last_col):
-        ws.conditional_format(first_row, first_col, last_row, last_col, {"type": "cell", "criteria": ">=", "value": 80, "format": rsi_extreme})
-        ws.conditional_format(first_row, first_col, last_row, last_col, {"type": "cell", "criteria": "between", "minimum": 70, "maximum": 79.999, "format": rsi_high})
-        ws.conditional_format(first_row, first_col, last_row, last_col, {"type": "cell", "criteria": "between", "minimum": 0.001, "maximum": 39.999, "format": rsi_low})
+    f_coin = pair({"bold": True, "align": "left"})
+    f_src = pair({"align": "center", "font_color": TEXT_MUTED, "font_size": 9.5})
+    f_price = pair({"align": "right", "num_format": "#,##0.0000"})
+    f_price_sm = pair({"align": "right", "num_format": "0.000000"})
+    f_pct_neu = pair({"align": "right", "num_format": "+0.0%;-0.0%;0.0%"})
+    f_num_neu = pair({"align": "center", "num_format": "0.0"})
+    f_txt_ctr = pair({"align": "center"})
+    f_txt_left = pair({"align": "left", "font_size": 9.5})
+    f_vol = pair({"align": "right", "font_size": 9.5})
+    f_fund_neu = pair({"align": "right", "num_format": "+0.000%;-0.000%;0.000%", "font_size": 9.5})
 
-    def apply_pct_heatmap(ws, first_row, last_row, first_col, last_col):
-        ws.conditional_format(first_row, first_col, last_row, last_col, {"type": "cell", "criteria": ">=", "value": 0.10, "format": pct_strong_pos})
-        ws.conditional_format(first_row, first_col, last_row, last_col, {"type": "cell", "criteria": "between", "minimum": 0.0001, "maximum": 0.0999, "format": pct_pos})
-        ws.conditional_format(first_row, first_col, last_row, last_col, {"type": "cell", "criteria": "<", "value": 0, "format": pct_neg})
+    # Highlighted semantic formats (1 Red, 1 Amber, 1 Green, 1 Grey)
+    f_heat_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="center", num_format="0.0")
+    f_heat_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="center", num_format="0.0")
+    f_heat_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="center", num_format="0.0")
 
-    def sheet(name, heading, kpi_line, headers, rows, formats=None, widths=None):
-        ws = wb.add_worksheet(name)
+    f_txt_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="center")
+    f_txt_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="center")
+    f_txt_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="center")
+    f_txt_cool = F(bg_color=COOL_BG, font_color=COOL_FG, bold=True, align="center", font_size=9.5)
+
+    f_pct_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="right", num_format="+0.0%;-0.0%;0.0%")
+    f_pct_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", num_format="+0.0%;-0.0%;0.0%")
+
+    f_fund_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", num_format="+0.000%;-0.000%;0.000%", font_size=9.5)
+    f_fund_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="right", num_format="+0.000%;-0.000%;0.000%", font_size=9.5)
+
+    f_err_cat = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="center")
+    f_ok_row = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="left")
+
+    def heat_fmt(val, z):
+        if val is None:
+            return f_num_neu[z]
+        if val >= 80:
+            return f_heat_red
+        if val >= 70:
+            return f_heat_amb
+        if val < 40:
+            return f_heat_grn
+        return f_num_neu[z]
+
+    def arrow_heat_fmt(val, z):
+        if val is None:
+            return f_txt_ctr[z]
+        if val >= 80:
+            return f_txt_red
+        if val >= 70:
+            return f_txt_amb
+        if val < 40:
+            return f_txt_grn
+        return f_txt_ctr[z]
+
+    def pct_fmt(val, z):
+        if val is None:
+            return f_pct_neu[z]
+        if val > 0.0001:
+            return f_pct_grn
+        if val < -0.0001:
+            return f_pct_red
+        return f_pct_neu[z]
+
+    def fund_fmt(val, z):
+        if val is None:
+            return f_fund_neu[z]
+        if val <= -0.0003:   # <= -0.03% -> Short squeeze trap warning!
+            return f_fund_red
+        if val >= 0.0003:    # >= +0.03% -> Crowded longs!
+            return f_fund_amb
+        return f_fund_neu[z]
+
+    def setup_fmt(tag):
+        if tag == "SHORT WATCH":
+            return f_txt_red
+        if tag in ("PEAK HEAT", "LOCAL HEAT"):
+            return f_txt_amb
+        return f_txt_cool
+
+    def write_price(ws, r, c, val, z):
+        if val is None:
+            ws.write(r, c, "-", f_txt_ctr[z])
+        else:
+            ws.write_number(r, c, float(val), f_price_sm[z] if abs(float(val)) < 0.01 else f_price[z])
+
+    def setup_sheet(ws, title, kpi, headers, widths):
         ws.hide_gridlines(2)
         ws.set_landscape()
         ws.fit_to_pages(1, 0)
-        ws.set_default_row(23)
+        ws.set_row(0, 26)
+        ws.set_row(1, 20)
+        ws.set_row(2, 6)
+        ws.set_row(3, 24)
         last_col = len(headers) - 1
-        ws.merge_range(0, 0, 0, last_col, heading, title_fmt)
-        ws.merge_range(1, 0, 1, last_col, kpi_line, kpi_fmt)
-        ws.set_row(0, 28)
-        ws.set_row(1, 22)
-        ws.set_row(2, 8)
-        ws.freeze_panes(4, 1)
+        ws.merge_range(0, 0, 0, last_col, title, fmt_title)
+        ws.merge_range(1, 0, 1, last_col, kpi, fmt_kpi)
+        for i, (h, w) in enumerate(zip(headers, widths)):
+            ws.write(3, i, h, fmt_hdr)
+            ws.set_column(i, i, w)
+        ws.freeze_panes(4, 2)
 
-        columns = [{"header": label, "header_format": header_fmt, **({"format": formats[i]} if formats and formats[i] else {})} for i, label in enumerate(headers)]
-        if formats:
-            for row in rows:
-                for i, value in enumerate(row):
-                    if formats[i] is date and isinstance(value, str):
-                        try:
-                            row[i] = datetime.fromisoformat(value).astimezone(IST).replace(tzinfo=None)
-                        except ValueError:
-                            pass
-        ws.add_table(3, 0, 3 + max(1, len(rows)), last_col, {
-            "name": "T_" + name.replace(" ", "_"),
-            "columns": columns,
-            "data": rows if rows else [[None] * len(headers)],
-            "style": "Table Style Light 1",
-            "banded_rows": False
-        })
-        ws.set_row(3, 28)
-        if formats:
-            for i, fmt in enumerate(formats):
-                if fmt is price:
-                    ws.conditional_format(4, i, 3 + max(1, len(rows)), i, {"type": "cell", "criteria": "between", "minimum": 1e-300, "maximum": 1e-5, "format": scientific})
-        if widths:
-            for col_idx, w in widths.items():
-                ws.set_column(col_idx, col_idx, w, formats[col_idx] if formats and col_idx < len(formats) else body)
-        else:
-            ws.set_column(0, last_col, 13, body)
-        return ws
+    sched = str(snapshot.get("scheduled_ist", "")).replace("T", " ")[:16] + " IST"
+    now_epoch = snapshot.get("epoch")
 
-    sources = snapshot.get("sources", {})
-    timing = sources.get("Scan timing", {}) if isinstance(sources.get("Scan timing"), dict) else {}
-    sched = str(snapshot.get("scheduled_ist", "on demand"))[:16].replace("T", " ")
+    # Cross-venue lookup maps for Volume & Funding Rate (0 extra API calls!)
+    venue_vol, venue_fund = {}, {}
+    for er in snapshot.get("exchange_rows") or []:
+        sym = er.get("coin")
+        if not sym:
+            continue
+        if er.get("turnover") is not None:
+            venue_vol[sym] = max(venue_vol.get(sym, 0.0), float(er["turnover"]))
+        if er.get("funding_rate") is not None and sym not in venue_fund:
+            venue_fund[sym] = float(er["funding_rate"])
 
-    # 1. TAB 1: WATCHLIST (One-View Color Heatmap)
-    watch_rows = []
-    below_cnt = ob_cnt = 0
-    for coin in snapshot.get("coins", []):
-        m = coin.get("metrics", {})
-        sig = coin.get("priority") or "TRACKING"
-        if "BELOW 70" in sig: below_cnt += 1
-        if any((m.get(tf, {}).get("rsi") or 0) >= 70 for tf in ("1d", "1w")): ob_cnt += 1
-        watch_rows.append([
-            coin["symbol"], sig, _short_source(coin.get("exchange"), coin.get("market")),
-            coin.get("price"), coin.get("day_gain"), coin.get("since_entry"), coin.get("from_peak"),
-            m.get("1h", {}).get("rsi"), m.get("4h", {}).get("rsi"), m.get("1d", {}).get("rsi"), m.get("1w", {}).get("rsi"),
-            m.get("1d", {}).get("mfi"), m.get("1w", {}).get("mfi"), coin.get("entered_at")
-        ])
-    watch_kpi = f"Time: {sched} IST   |   Coins: {len(watch_rows)}   |   Below-70 Weakening: {below_cnt}   |   1D/1W Overbought (>=70): {ob_cnt}   |   Colors: Red >=80  •  Yellow 70-80  •  Green <40"
-    watch_formats = [bold_coin, wrap, center, price, percent, percent, percent, decimal, decimal, decimal, decimal, decimal, decimal, date]
-    ws_w = sheet("Watchlist", "RSI WATCHLIST — LIVE ONE-VIEW HEATMAP", watch_kpi, WATCHLIST_HEADERS, watch_rows, watch_formats,
-                 widths={0: 10, 1: 23, 2: 12, 3: 12, 4: 9, 5: 9, 6: 9, 7: 8.5, 8: 8.5, 9: 8.5, 10: 8.5, 11: 8.5, 12: 8.5, 13: 13})
-    last_w = max(4, 3 + len(watch_rows))
-    apply_pct_heatmap(ws_w, 4, last_w, 4, 6)
-    apply_rsi_heatmap(ws_w, 4, last_w, 7, 12)
-    ws_w.conditional_format(4, 1, last_w, 1, {"type": "text", "criteria": "containing", "value": "NEW BELOW 70", "format": sig_new})
-    ws_w.conditional_format(4, 1, last_w, 1, {"type": "text", "criteria": "containing", "value": "BELOW 70", "format": sig_below})
-    ws_w.conditional_format(4, 1, last_w, 1, {"type": "text", "criteria": "containing", "value": "TRACKING", "format": sig_track})
+    # =====================================================================
+    # TAB 1: WATCHLIST (AUTO-SORTED TOP-DOWN ONE-VIEW HEATMAP)
+    # =====================================================================
+    coins = list(snapshot.get("coins") or [])
+    enriched = []
+    for c in coins:
+        m = c.get("metrics") or {}
+        tag, pri = _setup_tag(m)
+        macro_max = max(
+            (x for x in ((m.get("1d") or {}).get("rsi"), (m.get("1w") or {}).get("rsi")) if x is not None),
+            default=-1.0,
+        )
+        local_max = max(
+            (x for x in ((m.get("1h") or {}).get("rsi"), (m.get("4h") or {}).get("rsi")) if x is not None),
+            default=-1.0,
+        )
+        enriched.append((pri, -macro_max, -local_max, c.get("symbol", ""), tag, c))
+    enriched.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
 
-    # 2. TAB 2: TOP GAINERS (Deduplicated 1 Row/Coin + Full Color Heatmap)
-    deduped = _dedupe_gainers(snapshot.get("gainers", []))
-    gainer_rows = []
-    for idx, (r, ex_list) in enumerate(deduped, 1):
-        m = r.get("metrics", {})
-        gainer_rows.append([
-            idx, r["coin"], _short_source(r.get("exchange"), r.get("market")), r.get("price"), r.get("day_gain"),
-            m.get("1h", {}).get("rsi"), m.get("4h", {}).get("rsi"), m.get("1d", {}).get("rsi"), m.get("1w", {}).get("rsi"),
-            m.get("1d", {}).get("mfi"), ex_list
-        ])
-    gainer_kpi = f"Time: {sched} IST   |   Unique Gainers: {len(gainer_rows)} (Deduplicated)   |   Colors: Red >=80  •  Yellow 70-80  •  Green <40  •  Bright Green >=+10% Gain"
-    gainer_formats = [center, bold_coin, center, price, percent, decimal, decimal, decimal, decimal, decimal, wrap]
-    ws_g = sheet("Top Gainers", "DAILY TOP GAINERS — DEDUPLICATED HEATMAP", gainer_kpi, GAINER_HEADERS, gainer_rows, gainer_formats,
-                 widths={0: 5, 1: 10, 2: 12, 3: 12, 4: 9.5, 5: 8.5, 6: 8.5, 7: 8.5, 8: 8.5, 9: 8.5, 10: 32})
-    last_g = max(4, 3 + len(gainer_rows))
-    apply_pct_heatmap(ws_g, 4, last_g, 4, 4)
-    apply_rsi_heatmap(ws_g, 4, last_g, 5, 9)
+    short_watch_n = sum(1 for x in enriched if x[4] == "SHORT WATCH")
+    peak_heat_n = sum(1 for x in enriched if x[4] in ("PEAK HEAT", "LOCAL HEAT"))
 
-    # 3. OPTIONAL TABS (/weeklycoin, /expand, /research)
-    if weekly is not None:
-        weekly_headers = ["Coin", "Weekly Stage", "RSI 1W", "7D Peak 1D", "Latest 1D", "Extreme >=70", "Weak <70", "Slots", "Cov %", "Gainer Days"]
-        weekly_formats = [bold_coin, center, decimal, decimal, decimal, center, center, center, percent, center]
-        wk_kpi = f"Time: {sched} IST   |   Tracked: {len(weekly)}   |   Red = EXTREME_WEAKENING (Reversal Watch)   |   Yellow = EXTREME_HOLDING"
-        ws_wk = sheet("Weekly Coverage", "WEEKLY EXTREME-TO-WEAKENING TRACKER", wk_kpi, weekly_headers, weekly, weekly_formats,
-                      widths={0: 10, 1: 21, 2: 9, 3: 11, 4: 10, 5: 12, 6: 10, 7: 8, 8: 9, 9: 11})
-        last_wk = max(4, 3 + len(weekly))
-        apply_rsi_heatmap(ws_wk, 4, last_wk, 2, 4)
-        ws_wk.conditional_format(4, 1, last_wk, 1, {"type": "text", "criteria": "containing", "value": "EXTREME_WEAKENING", "format": sig_below})
-        ws_wk.conditional_format(4, 1, last_wk, 1, {"type": "text", "criteria": "containing", "value": "EXTREME_HOLDING", "format": sig_hold})
-
-    if history is not None:
-        sheet("Coin History", "STORED COIN OBSERVATIONS", f"Time: {sched} IST",
-            ["Captured IST", "Coin", "Exchange", "Market", "Price USDT", "Day %", "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1H", "MFI 4H", "MFI 1D", "MFI 1W", "Status"],
-            history, [date, bold_coin, center, center, price, percent, *[decimal] * 8, center])
-
-    if bars is not None:
-        sheet("Observed OHLCV", "OBSERVED CANDLES", f"Time: {sched} IST",
-            ["Open IST", "Exchange", "Market", "Instrument", "TF", "Open", "High", "Low", "Close", "Volume"],
-            bars, [date, center, center, body, center, *[price] * 4, volume])
-
-    if research is not None:
-        cols = ["variant", "horizon", "entries", "observed", "not_mature", "missing", "mean_return", "median_return", "weekly_unknown_evaluations", "entry_sample_missing"]
-        sheet("Research Summary", "PROSPECTIVE VARIANT COMPARISON", f"Window: {research.get('window_days', 21)} days",
-            ["Variant", "Horizon", "Entries", "Observed", "Not mature", "Missing", "Mean %", "Median %", "Weekly unknown", "Missing entry"],
-            [[row.get(c) for c in cols] for row in research["summary"]], [wrap, center, *[center] * 4, percent, percent, center, center])
-
-    # 4. COMPACT SUMMARY TAB
-    delivered = sum(1 for r in (schedule or []) if len(r) > 3 and r[3] == "DELIVERED")
-    missed = sum(1 for r in (schedule or []) if len(r) > 2 and r[2] == "MISSED")
-    ex_summary = []
-    for ex_name in ("Binance", "Bybit", "OKX", "Bitget", "Gate", "KuCoin"):
-        info = sources.get(ex_name, {})
-        if isinstance(info, dict):
-            errs = info.get("errors") or {}
-            if errs and (info.get("spot", 0) or info.get("futures", 0)):
-                ex_summary.append(f"{ex_name} (Spot)")
-            elif errs:
-                ex_summary.append(f"{ex_name} (Geo-blocked)")
-            else:
-                ex_summary.append(f"{ex_name} (OK)")
-    summary_rows = [
-        ["Scheduled IST", sched],
-        ["Scan Duration", f"{timing.get('duration_seconds', '?')}s ({timing.get('candle_requests', '?')} requests)"],
-        ["Status", snapshot.get("status", "UNKNOWN")],
-        ["06:00 Baseline", str(sources.get("06:00 baseline", "Unavailable"))],
-        ["Active Watchlist", f"{len(watch_rows)} coins ({below_cnt} Below-70, {ob_cnt} Overbought 1D/1W)"],
-        ["Unique Top Gainers", f"{len(gainer_rows)} coins (deduplicated)"],
-        ["Exchanges", "  |  ".join(ex_summary) or "Unavailable"],
-        ["Today's Slots", f"Delivered: {delivered}  |  Missed: {missed}" if schedule is not None else "On demand"],
+    w_headers = [
+        "Coin", "Setup", "Source", "Price", "Day %", "Peak %",
+        "Vol 24h", "Fund %", "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W",
+        "MFI 1D", "MFI 1W", "Age",
     ]
-    sheet("Summary", "SCAN SUMMARY", f"Status: {snapshot.get('status', 'UNKNOWN')}   |   Prices in USDT (IST)",
-          ["Metric", "Value"], summary_rows, [bold_coin, wrap], widths={0: 22, 1: 86})
+    w_widths = [11, 14, 13, 11, 8.5, 8.5, 9.5, 9.5, 9.5, 9.5, 8.5, 8.5, 8.5, 8.5, 6.5]
+    ws1 = wb.add_worksheet("Watchlist")
+    setup_sheet(
+        ws1,
+        "RSI WATCHLIST — TOP-DOWN ONE-VIEW",
+        f"Time: {sched}   |   Coins: {len(enriched)}   |   SHORT WATCH: {short_watch_n}   |   HEAT: {peak_heat_n}   |   Red >=80 / Squeeze  •  Yellow 70-80  •  Green <40 / +%",
+        w_headers,
+        w_widths,
+    )
+
+    for idx, (_, _, _, _, tag, c) in enumerate(enriched):
+        r = 4 + idx
+        z = idx % 2
+        ws1.set_row(r, 20)
+        sym = c.get("symbol", "")
+        m = c.get("metrics") or {}
+        vol = c.get("turnover") if c.get("turnover") is not None else venue_vol.get(sym)
+        fund = c.get("funding_rate") if c.get("funding_rate") is not None else venue_fund.get(sym)
+
+        ws1.write(r, 0, sym, f_coin[z])
+        ws1.write(r, 1, tag, setup_fmt(tag))
+        ws1.write(r, 2, _short_source(c.get("exchange"), c.get("market")), f_src[z])
+        write_price(ws1, r, 3, c.get("price"), z)
+
+        if c.get("day_gain") is not None:
+            ws1.write_number(r, 4, float(c["day_gain"]), pct_fmt(c["day_gain"], z))
+        else:
+            ws1.write(r, 4, "-", f_txt_ctr[z])
+
+        if c.get("from_peak") is not None:
+            ws1.write_number(r, 5, float(c["from_peak"]), pct_fmt(c["from_peak"], z))
+        else:
+            ws1.write(r, 5, "-", f_txt_ctr[z])
+
+        ws1.write(r, 6, _fmt_vol(vol), f_vol[z])
+
+        if fund is not None:
+            ws1.write_number(r, 7, float(fund), fund_fmt(fund, z))
+        else:
+            ws1.write(r, 7, "-", f_txt_ctr[z])
+
+        # RSI 1H & 4H with direction arrows (↑ / ↓)
+        s1h, v1h = _rsi_arrow_str(m.get("1h"))
+        s4h, v4h = _rsi_arrow_str(m.get("4h"))
+        ws1.write(r, 8, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
+        ws1.write(r, 9, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
+
+        # RSI 1D, 1W & MFI 1D, 1W
+        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 10):
+            v = (m.get(tf) or {}).get(key)
+            if v is not None:
+                ws1.write_number(r, ci, float(v), heat_fmt(v, z))
+            else:
+                ws1.write(r, ci, "-", f_txt_ctr[z])
+
+        ws1.write(r, 14, _fmt_age(c.get("entered_at"), now_epoch), f_src[z])
+
+    if enriched:
+        ws1.autofilter(3, 0, 3 + len(enriched), len(w_headers) - 1)
+
+    # =====================================================================
+    # TAB 2: TOP GAINERS (DEDUPLICATED ONE-VIEW)
+    # =====================================================================
+    gainers = _dedupe_gainers(snapshot.get("gainers") or [])
+    g_headers = [
+        "#", "Coin", "Source", "Price", "Day %", "Vol 24h", "Fund %",
+        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "Gainer On",
+    ]
+    g_widths = [5, 11, 13, 11, 8.5, 9.5, 9.5, 9.5, 9.5, 8.5, 8.5, 8.5, 28]
+    ws2 = wb.add_worksheet("Top Gainers")
+    setup_sheet(
+        ws2,
+        "DAILY TOP GAINERS — DEDUPLICATED",
+        f"Time: {sched}   |   Unique Gainers: {len(gainers)}   |   Red >=80 / Squeeze  •  Yellow 70-80  •  Green <40 / +%",
+        g_headers,
+        g_widths,
+    )
+
+    for idx, g in enumerate(gainers):
+        r = 4 + idx
+        z = idx % 2
+        ws2.set_row(r, 20)
+        sym = g.get("coin", "")
+        m = g.get("metrics") or {}
+        vol = g.get("turnover") if g.get("turnover") is not None else venue_vol.get(sym)
+        fund = g.get("funding_rate") if g.get("funding_rate") is not None else venue_fund.get(sym)
+
+        ws2.write_number(r, 0, idx + 1, f_txt_ctr[z])
+        ws2.write(r, 1, sym, f_coin[z])
+        ws2.write(r, 2, _short_source(g.get("exchange"), g.get("market")), f_src[z])
+        write_price(ws2, r, 3, g.get("price"), z)
+
+        dg = g.get("max_gain")
+        if dg is not None:
+            ws2.write_number(r, 4, float(dg), pct_fmt(dg, z))
+        else:
+            ws2.write(r, 4, "-", f_txt_ctr[z])
+
+        ws2.write(r, 5, _fmt_vol(vol), f_vol[z])
+
+        if fund is not None:
+            ws2.write_number(r, 6, float(fund), fund_fmt(fund, z))
+        else:
+            ws2.write(r, 6, "-", f_txt_ctr[z])
+
+        s1h, v1h = _rsi_arrow_str(m.get("1h"))
+        s4h, v4h = _rsi_arrow_str(m.get("4h"))
+        ws2.write(r, 7, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
+        ws2.write(r, 8, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
+
+        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi")), 9):
+            v = (m.get(tf) or {}).get(key)
+            if v is not None:
+                ws2.write_number(r, ci, float(v), heat_fmt(v, z))
+            else:
+                ws2.write(r, ci, "-", f_txt_ctr[z])
+
+        ws2.write(r, 12, ", ".join(g.get("gainer_exchanges") or []), f_txt_left[z])
+
+    if gainers:
+        ws2.autofilter(3, 0, 3 + len(gainers), len(g_headers) - 1)
+
+    # =====================================================================
+    # TAB 3: ERRORS ONLY (STRICT ERROR REPORTING — ZERO EXCESS DATA)
+    # =====================================================================
+    sources = snapshot.get("sources") or {}
+    errors = []
+
+    if sources.get("Run failure"):
+        errors.append(("Scan", "Engine", str(sources["Run failure"])))
+    if sources.get("CMC refresh"):
+        errors.append(("CMC", "Universe", str(sources["CMC refresh"])))
+    if "PAUSED" in str(sources.get("Admission decision", "")):
+        errors.append(("Admission", "CMC / Baseline", str(sources["Admission decision"])))
+    baseline_msg = str(sources.get("06:00 baseline", ""))
+    if "MISSING" in baseline_msg or "Fallback" in baseline_msg:
+        errors.append(("Baseline", "06:00 IST", baseline_msg))
+
+    for ex in EXCHANGES:
+        ex_info = sources.get(ex) or {}
+        ex_errs = ex_info.get("errors") or {}
+        if ex_errs:
+            detail = ", ".join(f"{mkt}={err}" for mkt, err in ex_errs.items())
+            if ex == "Binance" and "futures" in ex_errs and "spot" not in ex_errs:
+                detail += " (Spot fallback active)"
+            errors.append(("Exchange", ex, detail))
+
+    for c in coins:
+        st = str(c.get("status") or "OK")
+        if st != "OK":
+            errors.append(("Coin", c.get("symbol", "?"), st))
+
+    ws3 = wb.add_worksheet("Errors")
+    e_headers = ["Category", "Source / Coin", "Error Detail"]
+    e_widths = [14, 18, 72]
+    setup_sheet(
+        ws3,
+        "ERROR REPORT",
+        f"Time: {sched}   |   Active Errors: {len(errors)}",
+        e_headers,
+        e_widths,
+    )
+
+    if not errors:
+        ws3.set_row(4, 22)
+        ws3.write(4, 0, "System", f_txt_grn)
+        ws3.write(4, 1, "All Sources", f_ok_row)
+        ws3.write(4, 2, "No errors in this scan.", f_ok_row)
+    else:
+        for idx, (cat, src_name, detail) in enumerate(errors):
+            r = 4 + idx
+            z = idx % 2
+            ws3.set_row(r, 20)
+            ws3.write(r, 0, cat, f_err_cat)
+            ws3.write(r, 1, src_name, f_coin[z])
+            ws3.write(r, 2, detail, f_txt_left[z])
+
+    # Optional command-specific tabs (/weeklycoin, /expand)
+    if weekly:
+        ws_w = wb.add_worksheet("Weekly")
+        wh = ["Coin", "State", "Valid Slots", "Extreme Slots", "Below-70 Slots", "Days", "Peak 1D RSI", "Latest 1D RSI", "Latest 1W RSI"]
+        ww = [12, 20, 12, 13, 14, 8, 12, 13, 13]
+        setup_sheet(ws_w, "WEEKLY 7-DAY TRACKER", f"Time: {sched}   |   Coins: {len(weekly)}", wh, ww)
+        for idx, row in enumerate(weekly):
+            r = 4 + idx
+            z = idx % 2
+            ws_w.set_row(r, 20)
+            for ci, val in enumerate(row[:len(wh)]):
+                if ci == 0:
+                    ws_w.write(r, ci, val, f_coin[z])
+                elif ci == 1:
+                    s = str(val)
+                    fmt = f_txt_red if "WEAKENING" in s else (f_txt_amb if "HOLDING" in s else f_txt_cool)
+                    ws_w.write(r, ci, s, fmt)
+                elif isinstance(val, (int, float)) and ci >= 6:
+                    ws_w.write_number(r, ci, float(val), heat_fmt(val, z))
+                elif isinstance(val, (int, float)):
+                    ws_w.write_number(r, ci, val, f_txt_ctr[z])
+                else:
+                    ws_w.write(r, ci, "-" if val is None else str(val), f_txt_ctr[z])
+
+    if history:
+        ws_h = wb.add_worksheet("History")
+        hh = ["Time IST", "Coin", "Exchange", "Market", "Price", "Day %",
+              "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1H", "MFI 4H", "MFI 1D", "MFI 1W", "Status"]
+        hw = [18, 10, 10, 8, 11, 9, 8, 8, 8, 8, 8, 8, 8, 8, 14]
+        setup_sheet(ws_h, "COIN HISTORY", f"Rows: {len(history)}", hh, hw)
+        for idx, row in enumerate(history):
+            r = 4 + idx
+            z = idx % 2
+            ws_h.set_row(r, 19)
+            for ci, val in enumerate(row[:len(hh)]):
+                if val is None:
+                    ws_h.write(r, ci, "-", f_txt_ctr[z])
+                elif ci == 5 and isinstance(val, (int, float)):
+                    ws_h.write_number(r, ci, float(val), pct_fmt(val, z))
+                elif 6 <= ci <= 13 and isinstance(val, (int, float)):
+                    ws_h.write_number(r, ci, float(val), heat_fmt(val, z))
+                elif isinstance(val, (int, float)):
+                    ws_h.write_number(r, ci, float(val), f_price[z])
+                else:
+                    ws_h.write(r, ci, str(val), f_txt_ctr[z])
 
     wb.close()
     return file
