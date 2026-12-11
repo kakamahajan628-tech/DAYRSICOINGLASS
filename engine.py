@@ -325,7 +325,7 @@ class Engine:
                 if stale_below:
                     priority = (priority if below else "BELOW 70") + " (last valid: " + ",".join(stale_below) + ")"
                 if breaks: priority = "NEW " + priority
-                coin = {**record, "price": price, "day_gain": row.get("day_gain"), "metrics": metric, "coinglass": cg.get(symbol, {}),
+                coin = {**record, "price": price, "day_gain": row.get("day_gain"), "turnover": row.get("turnover"), "funding_rate": row.get("funding_rate"), "metrics": metric, "coinglass": cg.get(symbol, {}),
                     "since_entry": price / record["entry_price"] - 1 if price else None, "from_peak": price / record["peak"] - 1 if price else None,
                     "updated_at": row.get("captured_at"), "priority": priority, "gainer_exchanges": ranks.get(symbol, []),
                     "status": "OK" if all(tf in metric for tf in RULE_FRAMES) and not [e for e in errors if not e.startswith("1w:")] and price else "PARTIAL: " + ";".join([e for e in errors if not e.startswith("1w:")] or [row.get("status", "MISSING")])}
