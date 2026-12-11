@@ -280,11 +280,11 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     peak_heat_n = sum(1 for x in enriched if x[4] in ("PEAK HEAT", "LOCAL HEAT"))
 
     w_headers = [
-        "Coin", "Setup", "Source", "Price", "Day %", "Peak %",
+        "Coin", "Setup", "Source", "Price", "Peak", "Day %", "Peak %",
         "Vol 24h", "Fund %", "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W",
         "MFI 1D", "MFI 1W", "Age",
     ]
-    w_widths = [11, 14, 13, 11, 8.5, 8.5, 9.5, 9.5, 9.5, 9.5, 8.5, 8.5, 8.5, 8.5, 6.5]
+    w_widths = [11, 14, 13, 11, 11, 8.5, 8.5, 9.5, 9.5, 9.5, 9.5, 8.5, 8.5, 8.5, 8.5, 6.5]
     ws1 = wb.add_worksheet("Watchlist")
     setup_sheet(
         ws1,
@@ -307,39 +307,40 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         ws1.write(r, 1, tag, setup_fmt(tag))
         ws1.write(r, 2, _short_source(c.get("exchange"), c.get("market")), f_src[z])
         write_price(ws1, r, 3, c.get("price"), z)
+        write_price(ws1, r, 4, c.get("peak"), z)
 
         if c.get("day_gain") is not None:
-            ws1.write_number(r, 4, float(c["day_gain"]), pct_fmt(c["day_gain"], z))
-        else:
-            ws1.write(r, 4, "-", f_txt_ctr[z])
-
-        if c.get("from_peak") is not None:
-            ws1.write_number(r, 5, float(c["from_peak"]), pct_fmt(c["from_peak"], z))
+            ws1.write_number(r, 5, float(c["day_gain"]), pct_fmt(c["day_gain"], z))
         else:
             ws1.write(r, 5, "-", f_txt_ctr[z])
 
-        ws1.write(r, 6, _fmt_vol(vol), f_vol[z])
+        if c.get("from_peak") is not None:
+            ws1.write_number(r, 6, float(c["from_peak"]), pct_fmt(c["from_peak"], z))
+        else:
+            ws1.write(r, 6, "-", f_txt_ctr[z])
+
+        ws1.write(r, 7, _fmt_vol(vol), f_vol[z])
 
         if fund is not None:
-            ws1.write_number(r, 7, float(fund), fund_fmt(fund, z))
+            ws1.write_number(r, 8, float(fund), fund_fmt(fund, z))
         else:
-            ws1.write(r, 7, "-", f_txt_ctr[z])
+            ws1.write(r, 8, "-", f_txt_ctr[z])
 
         # RSI 1H & 4H with direction arrows (↑ / ↓)
         s1h, v1h = _rsi_arrow_str(m.get("1h"))
         s4h, v4h = _rsi_arrow_str(m.get("4h"))
-        ws1.write(r, 8, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
-        ws1.write(r, 9, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
+        ws1.write(r, 9, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
+        ws1.write(r, 10, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
 
         # RSI 1D, 1W & MFI 1D, 1W
-        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 10):
+        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 11):
             v = (m.get(tf) or {}).get(key)
             if v is not None:
                 ws1.write_number(r, ci, float(v), heat_fmt(v, z))
             else:
                 ws1.write(r, ci, "-", f_txt_ctr[z])
 
-        ws1.write(r, 14, _fmt_age(c.get("entered_at"), now_epoch), f_src[z])
+        ws1.write(r, 15, _fmt_age(c.get("entered_at"), now_epoch), f_src[z])
 
     if enriched:
         ws1.autofilter(3, 0, 3 + len(enriched), len(w_headers) - 1)
