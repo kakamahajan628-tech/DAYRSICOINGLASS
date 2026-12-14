@@ -201,6 +201,35 @@ def format_result_card(rec, all_records):
     return "\n".join(lines)
 
 
+def consolidate_market_stats(symbol, ref_price, exchanges):
+    total_vol = 0.0
+    vol_count = 0
+    total_oi = 0.0
+    oi_count = 0
+    for ex_name in EXCHANGES:
+        ex_obj = exchanges.get(ex_name)
+        if not ex_obj:
+            continue
+        for mkt in ("futures", "spot"):
+            r = ex_obj.catalog.get(mkt, {}).get(symbol)
+            if not r or r.get("status") != "OK":
+                continue
+            p = r.get("price")
+            if ref_price and ref_price > 0 and p and p > 0:
+                if abs(p - ref_price) / ref_price > 0.25:
+                    continue
+            t = r.get("turnover")
+            if t is not None and t > 0:
+                total_vol += t
+                vol_count += 1
+            if mkt == "futures":
+                oi = r.get("oi_usd")
+                if oi is not None and oi > 0:
+                    total_oi += oi
+                    oi_count += 1
+    return (total_vol if vol_count else None), (total_oi if oi_count else None)
+
+
 class Engine:
     def __init__(self, store, telegram=None, browser=None, market_loader=markets):
         self.store,self.telegram = store,telegram
@@ -525,11 +554,14 @@ class Engine:
                 fut_p = row.get("price") if row.get("market") == "futures" else next((exchanges[e].catalog["futures"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["futures"].get(symbol, {}).get("price")), None)
                 spot_p = exchanges[name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
                 prem_pct = (fut_p / spot_p - 1) if (fut_p and spot_p and spot_p > 0) else None
-                oi_usd = row.get("oi_usd") or next((exchanges[e].catalog["futures"].get(symbol, {}).get("oi_usd") for e in EXCHANGES if exchanges[e].catalog["futures"].get(symbol, {}).get("oi_usd")), None)
-                prev_oi = record.get("last_oi")
+                cum_vol, cum_oi = consolidate_market_stats(symbol, price, exchanges)
+                oi_usd = cum_oi if cum_oi is not None else row.get("oi_usd")
+                prev_oi = record.get("last_oi") if record.get("oi_mode") == "cum6" else None
                 oi_chg = (oi_usd / prev_oi - 1) if (oi_usd and prev_oi and prev_oi > 0) else None
-                if oi_usd: record["last_oi"] = oi_usd
-                coin = {**record, "exchange": name, "market": use_market, "instrument": use_inst, "price": price, "day_gain": row.get("day_gain"), "turnover": row.get("turnover"),
+                if oi_usd:
+                    record["last_oi"] = oi_usd
+                    record["oi_mode"] = "cum6"
+                coin = {**record, "exchange": name, "market": use_market, "instrument": use_inst, "price": price, "day_gain": row.get("day_gain"), "turnover": cum_vol if cum_vol is not None else row.get("turnover"),
                     "funding_rate": row.get("funding_rate"), "oi_usd": oi_usd, "oi_chg": oi_chg, "prem_pct": prem_pct,
                     "metrics": metric, "coinglass": cg.get(symbol, {}),
                     "since_entry": price / record["entry_price"] - 1 if price else None, "from_peak": price / record["peak"] - 1 if price else None,
@@ -541,6 +573,9 @@ class Engine:
             for symbol in sorted(set(watch) | set(ranks)):
                 for exchange_name in EXCHANGES:
                     detail = dict(selected[(symbol, exchange_name)])
+                    cum_vol_d, cum_oi_d = consolidate_market_stats(symbol, detail.get("price"), exchanges)
+                    if cum_vol_d is not None: detail["turnover"] = cum_vol_d
+                    if cum_oi_d is not None: detail["oi_usd"] = cum_oi_d
                     detail["coinglass"] = cg.get(symbol, {})
                     if detail.get("market") == "futures" and detail.get("price"):
                         sp = exchanges[exchange_name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
