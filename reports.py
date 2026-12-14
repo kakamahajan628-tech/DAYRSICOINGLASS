@@ -1,8 +1,8 @@
-"""Clean, one-view Pro Trader Excel report generator (single-green heatmap + error-only Tab 3)."""
+"""Clean, adaptive Pro Trader Excel report generator (Microstructure Edge + single-green palette + Errors tab)."""
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import xlsxwriter
-from domain import EXCHANGES, FRAMES
+from domain import EXCHANGES
 
 IST = ZoneInfo("Asia/Kolkata")
 EXCHANGE_PRIORITY = {"Binance": 0, "OKX": 1, "Gate": 2, "Bitget": 3, "KuCoin": 4, "Bybit": 5}
@@ -39,17 +39,20 @@ def _dedupe_gainers(gainers):
             (r.get("day_gain") for r in rows if r.get("day_gain") is not None),
             default=best.get("day_gain"),
         )
-        # Borrow best non-null turnover & funding_rate across venues for the same coin.
         if best.get("turnover") is None:
             best["turnover"] = max((r.get("turnover") for r in rows if r.get("turnover") is not None), default=None)
         if best.get("funding_rate") is None:
             best["funding_rate"] = next((r.get("funding_rate") for r in rows if r.get("funding_rate") is not None), None)
+        if best.get("oi_usd") is None:
+            best["oi_usd"] = max((r.get("oi_usd") for r in rows if r.get("oi_usd") is not None), default=None)
+        if best.get("prem_pct") is None:
+            best["prem_pct"] = next((r.get("prem_pct") for r in rows if r.get("prem_pct") is not None), None)
         out.append(best)
     out.sort(key=lambda r: (-(r.get("max_gain") if r.get("max_gain") is not None else -999), r.get("coin", "")))
     return out
 
 
-def _fmt_vol(val):
+def _fmt_usd_compact(val):
     if val is None:
         return "-"
     try:
@@ -65,6 +68,19 @@ def _fmt_vol(val):
     return f"${v:.0f}"
 
 
+def _fmt_oi(oi_usd, oi_chg=None):
+    if oi_usd is None:
+        return "-", None
+    base = _fmt_usd_compact(oi_usd)
+    arrow = ""
+    if oi_chg is not None:
+        if oi_chg >= 0.015:
+            arrow = " ↑"
+        elif oi_chg <= -0.015:
+            arrow = " ↓"
+    return base + arrow, oi_chg
+
+
 def _fmt_age(entered_at, now_epoch):
     if not entered_at or not now_epoch:
         return "-"
@@ -78,6 +94,18 @@ def _fmt_age(entered_at, now_epoch):
         return f"{secs // 86400}d"
     except Exception:
         return "-"
+
+
+def _fmt_btc_banner(sources):
+    btc = (sources or {}).get("BTC regime") or {}
+    p = btc.get("price")
+    g = btc.get("day_gain")
+    if p is None:
+        return ""
+    if g is None:
+        return f"   |   BTC: ${p:,.0f}"
+    tag = "BULLISH" if g >= 0.015 else ("DUMP" if g <= -0.015 else "NEUTRAL")
+    return f"   |   BTC: ${p:,.0f} ({g:+.1%} {tag})"
 
 
 def _setup_tag(metrics):
@@ -112,6 +140,12 @@ def _rsi_arrow_str(m):
     return f"{val:.1f}{arrow}", val
 
 
+def _apply_adaptive_widths(ws, headers, min_widths, max_lens):
+    for i, (h, mw) in enumerate(zip(headers, min_widths)):
+        w = max(mw, min(len(h) + 3, max_lens.get(i, len(h)) + 2.5))
+        ws.set_column(i, i, round(w, 1))
+
+
 def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=None, research=None):
     wb = xlsxwriter.Workbook(str(file), {"nan_inf_to_errors": True})
 
@@ -137,9 +171,8 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
 
     fmt_title = wb.add_format({"font_name": FONT, "font_size": 13, "bold": True, "font_color": "#FFFFFF", "bg_color": NAVY, "valign": "vcenter", "indent": 1})
     fmt_kpi = wb.add_format({"font_name": FONT, "font_size": 9.5, "bold": True, "font_color": "#334155", "bg_color": SUB_BG, "valign": "vcenter", "indent": 1, "bottom": 2, "bottom_color": "#CBD5E1"})
-    fmt_hdr = wb.add_format({"font_name": FONT, "font_size": 10, "bold": True, "font_color": "#FFFFFF", "bg_color": SLATE, "align": "center", "valign": "vcenter", "border": 1, "border_color": "#334155"})
+    fmt_hdr = wb.add_format({"font_name": FONT, "font_size": 9.5, "bold": True, "font_color": "#FFFFFF", "bg_color": SLATE, "align": "center", "valign": "vcenter", "border": 1, "border_color": "#334155"})
 
-    # Neutral & Zebra base formats
     def pair(extra):
         opts = {"font_color": TEXT_DARK, **extra}
         return (F(bg_color="#FFFFFF", **opts), F(bg_color=ZEBRA, **opts))
@@ -149,6 +182,7 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     f_price = pair({"align": "right", "num_format": "#,##0.0000"})
     f_price_sm = pair({"align": "right", "num_format": "0.000000"})
     f_pct_neu = pair({"align": "right", "num_format": "+0.0%;-0.0%;0.0%"})
+    f_prem_neu = pair({"align": "right", "num_format": "+0.00%;-0.00%;0.00%", "font_size": 9.5})
     f_num_neu = pair({"align": "center", "num_format": "0.0"})
     f_txt_ctr = pair({"align": "center"})
     f_txt_left = pair({"align": "left", "font_size": 9.5})
@@ -160,16 +194,22 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     f_heat_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="center", num_format="0.0")
     f_heat_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="center", num_format="0.0")
 
-    f_txt_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="center")
-    f_txt_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="center")
-    f_txt_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="center")
+    f_txt_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="center", font_size=9.5)
+    f_txt_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="center", font_size=9.5)
+    f_txt_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="center", font_size=9.5)
     f_txt_cool = F(bg_color=COOL_BG, font_color=COOL_FG, bold=True, align="center", font_size=9.5)
 
     f_pct_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="right", num_format="+0.0%;-0.0%;0.0%")
     f_pct_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", num_format="+0.0%;-0.0%;0.0%")
 
+    f_prem_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", num_format="+0.00%;-0.00%;0.00%", font_size=9.5)
+    f_prem_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="right", num_format="+0.00%;-0.00%;0.00%", font_size=9.5)
+
     f_fund_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", num_format="+0.000%;-0.000%;0.000%", font_size=9.5)
     f_fund_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="right", num_format="+0.000%;-0.000%;0.000%", font_size=9.5)
+
+    f_oi_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", font_size=9.5)
+    f_oi_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="right", font_size=9.5)
 
     f_err_cat = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="center")
     f_ok_row = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="left")
@@ -208,11 +248,40 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     def fund_fmt(val, z):
         if val is None:
             return f_fund_neu[z]
-        if val <= -0.0003:   # <= -0.03% -> Short squeeze trap warning!
+        if val <= -0.0003:   # <= -0.03% -> Short squeeze trap!
             return f_fund_red
         if val >= 0.0003:    # >= +0.03% -> Crowded longs!
             return f_fund_amb
         return f_fund_neu[z]
+
+    def prem_fmt(val, z):
+        if val is None:
+            return f_prem_neu[z]
+        if val <= -0.003:    # Perp below Spot -> Short squeeze risk!
+            return f_prem_red
+        if val >= 0.003:     # Perp above Spot -> Degens chasing longs!
+            return f_prem_amb
+        return f_prem_neu[z]
+
+    def oi_fmt(chg, z):
+        if chg is None:
+            return f_vol[z]
+        if chg >= 0.03:      # OI surging >= +3% in 30m
+            return f_oi_red
+        if chg <= -0.03:     # OI draining <= -3% in 30m (longs closing!)
+            return f_oi_grn
+        return f_vol[z]
+
+    def volx_fmt(val, z):
+        if val is None:
+            return f_txt_ctr[z]
+        if val >= 3.0:       # Blow-off climax spike
+            return f_txt_red
+        if val >= 2.0:       # High expansion
+            return f_txt_amb
+        if val <= 0.6:       # Buying drying up
+            return f_txt_cool
+        return f_txt_ctr[z]
 
     def setup_fmt(tag):
         if tag == "SHORT WATCH":
@@ -227,7 +296,7 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         else:
             ws.write_number(r, c, float(val), f_price_sm[z] if abs(float(val)) < 0.01 else f_price[z])
 
-    def setup_sheet(ws, title, kpi, headers, widths):
+    def setup_sheet(ws, title, kpi, headers):
         ws.hide_gridlines(2)
         ws.set_landscape()
         ws.fit_to_pages(1, 0)
@@ -238,16 +307,17 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         last_col = len(headers) - 1
         ws.merge_range(0, 0, 0, last_col, title, fmt_title)
         ws.merge_range(1, 0, 1, last_col, kpi, fmt_kpi)
-        for i, (h, w) in enumerate(zip(headers, widths)):
+        for i, h in enumerate(headers):
             ws.write(3, i, h, fmt_hdr)
-            ws.set_column(i, i, w)
         ws.freeze_panes(4, 2)
 
     sched = str(snapshot.get("scheduled_ist", "")).replace("T", " ")[:16] + " IST"
     now_epoch = snapshot.get("epoch")
+    sources = snapshot.get("sources") or {}
+    btc_str = _fmt_btc_banner(sources)
 
-    # Cross-venue lookup maps for Volume & Funding Rate (0 extra API calls!)
-    venue_vol, venue_fund = {}, {}
+    # Cross-venue lookup maps (0 extra API calls!)
+    venue_vol, venue_fund, venue_oi, venue_prem = {}, {}, {}, {}
     for er in snapshot.get("exchange_rows") or []:
         sym = er.get("coin")
         if not sym:
@@ -256,9 +326,13 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
             venue_vol[sym] = max(venue_vol.get(sym, 0.0), float(er["turnover"]))
         if er.get("funding_rate") is not None and sym not in venue_fund:
             venue_fund[sym] = float(er["funding_rate"])
+        if er.get("oi_usd") is not None:
+            venue_oi[sym] = max(venue_oi.get(sym, 0.0), float(er["oi_usd"]))
+        if er.get("prem_pct") is not None and sym not in venue_prem:
+            venue_prem[sym] = float(er["prem_pct"])
 
     # =====================================================================
-    # TAB 1: WATCHLIST (AUTO-SORTED TOP-DOWN ONE-VIEW HEATMAP)
+    # TAB 1: WATCHLIST (ADAPTIVE TOP-DOWN + MICROSTRUCTURE EDGE VIEW)
     # =====================================================================
     coins = list(snapshot.get("coins") or [])
     enriched = []
@@ -281,17 +355,17 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
 
     w_headers = [
         "Coin", "Setup", "Source", "Price", "Peak", "Day %", "Peak %",
-        "Vol 24h", "Fund %", "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W",
-        "MFI 1D", "MFI 1W", "Age",
+        "Vol 24h", "OI", "Fund %", "Prem %", "Vol x",
+        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "MFI 1W", "Age",
     ]
-    w_widths = [11, 14, 13, 11, 11, 8.5, 8.5, 9.5, 9.5, 9.5, 9.5, 8.5, 8.5, 8.5, 8.5, 6.5]
+    w_min_w = [9.5, 13, 12, 10, 10, 7.5, 7.5, 8.5, 9.5, 8.5, 8, 6.5, 8.5, 8.5, 7.5, 7.5, 7.5, 7.5, 5.5]
+    w_lens = {}
     ws1 = wb.add_worksheet("Watchlist")
     setup_sheet(
         ws1,
-        "RSI WATCHLIST — TOP-DOWN ONE-VIEW",
-        f"Time: {sched}   |   Coins: {len(enriched)}   |   SHORT WATCH: {short_watch_n}   |   HEAT: {peak_heat_n}   |   Red >=80 / Squeeze  •  Yellow 70-80  •  Green <40 / +%",
+        "RSI WATCHLIST — TOP-DOWN & MICROSTRUCTURE EDGE",
+        f"Time: {sched}{btc_str}   |   Coins: {len(enriched)}   |   SHORT WATCH: {short_watch_n}   |   HEAT: {peak_heat_n}",
         w_headers,
-        w_widths,
     )
 
     for idx, (_, _, _, _, tag, c) in enumerate(enriched):
@@ -302,10 +376,19 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         m = c.get("metrics") or {}
         vol = c.get("turnover") if c.get("turnover") is not None else venue_vol.get(sym)
         fund = c.get("funding_rate") if c.get("funding_rate") is not None else venue_fund.get(sym)
+        oi_usd = c.get("oi_usd") if c.get("oi_usd") is not None else venue_oi.get(sym)
+        oi_chg = c.get("oi_chg")
+        prem = c.get("prem_pct") if c.get("prem_pct") is not None else venue_prem.get(sym)
+        vol_x = (m.get("1h") or {}).get("vol_ratio") or (m.get("4h") or {}).get("vol_ratio")
+
+        src_txt = _short_source(c.get("exchange"), c.get("market"))
+        vol_txt = _fmt_usd_compact(vol)
+        oi_txt, _ = _fmt_oi(oi_usd, oi_chg)
+        age_txt = _fmt_age(c.get("entered_at"), now_epoch)
 
         ws1.write(r, 0, sym, f_coin[z])
         ws1.write(r, 1, tag, setup_fmt(tag))
-        ws1.write(r, 2, _short_source(c.get("exchange"), c.get("market")), f_src[z])
+        ws1.write(r, 2, src_txt, f_src[z])
         write_price(ws1, r, 3, c.get("price"), z)
         write_price(ws1, r, 4, c.get("peak"), z)
 
@@ -319,48 +402,61 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         else:
             ws1.write(r, 6, "-", f_txt_ctr[z])
 
-        ws1.write(r, 7, _fmt_vol(vol), f_vol[z])
+        ws1.write(r, 7, vol_txt, f_vol[z])
+        ws1.write(r, 8, oi_txt, oi_fmt(oi_chg, z))
 
         if fund is not None:
-            ws1.write_number(r, 8, float(fund), fund_fmt(fund, z))
+            ws1.write_number(r, 9, float(fund), fund_fmt(fund, z))
         else:
-            ws1.write(r, 8, "-", f_txt_ctr[z])
+            ws1.write(r, 9, "-", f_txt_ctr[z])
 
-        # RSI 1H & 4H with direction arrows (↑ / ↓)
+        if prem is not None:
+            ws1.write_number(r, 10, float(prem), prem_fmt(prem, z))
+        else:
+            ws1.write(r, 10, "-", f_txt_ctr[z])
+
+        if vol_x is not None:
+            ws1.write(r, 11, f"{float(vol_x):.1f}x", volx_fmt(float(vol_x), z))
+        else:
+            ws1.write(r, 11, "-", f_txt_ctr[z])
+
         s1h, v1h = _rsi_arrow_str(m.get("1h"))
         s4h, v4h = _rsi_arrow_str(m.get("4h"))
-        ws1.write(r, 9, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
-        ws1.write(r, 10, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
+        ws1.write(r, 12, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
+        ws1.write(r, 13, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
 
-        # RSI 1D, 1W & MFI 1D, 1W
-        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 11):
+        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 14):
             v = (m.get(tf) or {}).get(key)
             if v is not None:
                 ws1.write_number(r, ci, float(v), heat_fmt(v, z))
             else:
                 ws1.write(r, ci, "-", f_txt_ctr[z])
 
-        ws1.write(r, 15, _fmt_age(c.get("entered_at"), now_epoch), f_src[z])
+        ws1.write(r, 18, age_txt, f_src[z])
 
+        for ci, txt in ((0, sym), (1, tag), (2, src_txt), (7, vol_txt), (8, oi_txt), (18, age_txt)):
+            w_lens[ci] = max(w_lens.get(ci, 0), len(str(txt)))
+
+    _apply_adaptive_widths(ws1, w_headers, w_min_w, w_lens)
     if enriched:
         ws1.autofilter(3, 0, 3 + len(enriched), len(w_headers) - 1)
 
     # =====================================================================
-    # TAB 2: TOP GAINERS (DEDUPLICATED ONE-VIEW)
+    # TAB 2: TOP GAINERS (DEDUPLICATED + MICROSTRUCTURE)
     # =====================================================================
     gainers = _dedupe_gainers(snapshot.get("gainers") or [])
     g_headers = [
-        "#", "Coin", "Source", "Price", "Day %", "Vol 24h", "Fund %",
+        "#", "Coin", "Source", "Price", "Day %", "Vol 24h", "OI", "Fund %", "Prem %", "Vol x",
         "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "Gainer On",
     ]
-    g_widths = [5, 11, 13, 11, 8.5, 9.5, 9.5, 9.5, 9.5, 8.5, 8.5, 8.5, 28]
+    g_min_w = [4.5, 9.5, 12, 10, 7.5, 8.5, 8.5, 8.5, 8, 6.5, 8.5, 8.5, 7.5, 7.5, 7.5, 22]
+    g_lens = {}
     ws2 = wb.add_worksheet("Top Gainers")
     setup_sheet(
         ws2,
         "DAILY TOP GAINERS — DEDUPLICATED",
-        f"Time: {sched}   |   Unique Gainers: {len(gainers)}   |   Red >=80 / Squeeze  •  Yellow 70-80  •  Green <40 / +%",
+        f"Time: {sched}{btc_str}   |   Unique Gainers: {len(gainers)}",
         g_headers,
-        g_widths,
     )
 
     for idx, g in enumerate(gainers):
@@ -370,11 +466,19 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         sym = g.get("coin", "")
         m = g.get("metrics") or {}
         vol = g.get("turnover") if g.get("turnover") is not None else venue_vol.get(sym)
+        oi_usd = g.get("oi_usd") if g.get("oi_usd") is not None else venue_oi.get(sym)
         fund = g.get("funding_rate") if g.get("funding_rate") is not None else venue_fund.get(sym)
+        prem = g.get("prem_pct") if g.get("prem_pct") is not None else venue_prem.get(sym)
+        vol_x = (m.get("1h") or {}).get("vol_ratio") or (m.get("4h") or {}).get("vol_ratio")
+
+        src_txt = _short_source(g.get("exchange"), g.get("market"))
+        vol_txt = _fmt_usd_compact(vol)
+        oi_txt = _fmt_usd_compact(oi_usd)
+        ex_txt = ", ".join(g.get("gainer_exchanges") or [])
 
         ws2.write_number(r, 0, idx + 1, f_txt_ctr[z])
         ws2.write(r, 1, sym, f_coin[z])
-        ws2.write(r, 2, _short_source(g.get("exchange"), g.get("market")), f_src[z])
+        ws2.write(r, 2, src_txt, f_src[z])
         write_price(ws2, r, 3, g.get("price"), z)
 
         dg = g.get("max_gain")
@@ -383,36 +487,48 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         else:
             ws2.write(r, 4, "-", f_txt_ctr[z])
 
-        ws2.write(r, 5, _fmt_vol(vol), f_vol[z])
+        ws2.write(r, 5, vol_txt, f_vol[z])
+        ws2.write(r, 6, oi_txt, f_vol[z])
 
         if fund is not None:
-            ws2.write_number(r, 6, float(fund), fund_fmt(fund, z))
+            ws2.write_number(r, 7, float(fund), fund_fmt(fund, z))
         else:
-            ws2.write(r, 6, "-", f_txt_ctr[z])
+            ws2.write(r, 7, "-", f_txt_ctr[z])
+
+        if prem is not None:
+            ws2.write_number(r, 8, float(prem), prem_fmt(prem, z))
+        else:
+            ws2.write(r, 8, "-", f_txt_ctr[z])
+
+        if vol_x is not None:
+            ws2.write(r, 9, f"{float(vol_x):.1f}x", volx_fmt(float(vol_x), z))
+        else:
+            ws2.write(r, 9, "-", f_txt_ctr[z])
 
         s1h, v1h = _rsi_arrow_str(m.get("1h"))
         s4h, v4h = _rsi_arrow_str(m.get("4h"))
-        ws2.write(r, 7, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
-        ws2.write(r, 8, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
+        ws2.write(r, 10, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
+        ws2.write(r, 11, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
 
-        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi")), 9):
+        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi")), 12):
             v = (m.get(tf) or {}).get(key)
             if v is not None:
                 ws2.write_number(r, ci, float(v), heat_fmt(v, z))
             else:
                 ws2.write(r, ci, "-", f_txt_ctr[z])
 
-        ws2.write(r, 12, ", ".join(g.get("gainer_exchanges") or []), f_txt_left[z])
+        ws2.write(r, 15, ex_txt, f_txt_left[z])
+        for ci, txt in ((1, sym), (2, src_txt), (5, vol_txt), (6, oi_txt), (15, ex_txt)):
+            g_lens[ci] = max(g_lens.get(ci, 0), len(str(txt)))
 
+    _apply_adaptive_widths(ws2, g_headers, g_min_w, g_lens)
     if gainers:
         ws2.autofilter(3, 0, 3 + len(gainers), len(g_headers) - 1)
 
     # =====================================================================
     # TAB 3: ERRORS ONLY (STRICT ERROR REPORTING — ZERO EXCESS DATA)
     # =====================================================================
-    sources = snapshot.get("sources") or {}
     errors = []
-
     if sources.get("Run failure"):
         errors.append(("Scan", "Engine", str(sources["Run failure"])))
     if sources.get("CMC refresh"):
@@ -439,14 +555,8 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
 
     ws3 = wb.add_worksheet("Errors")
     e_headers = ["Category", "Source / Coin", "Error Detail"]
-    e_widths = [14, 18, 72]
-    setup_sheet(
-        ws3,
-        "ERROR REPORT",
-        f"Time: {sched}   |   Active Errors: {len(errors)}",
-        e_headers,
-        e_widths,
-    )
+    setup_sheet(ws3, "ERROR REPORT", f"Time: {sched}   |   Active Errors: {len(errors)}", e_headers)
+    e_lens = {}
 
     if not errors:
         ws3.set_row(4, 22)
@@ -461,13 +571,15 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
             ws3.write(r, 0, cat, f_err_cat)
             ws3.write(r, 1, src_name, f_coin[z])
             ws3.write(r, 2, detail, f_txt_left[z])
+            e_lens[1] = max(e_lens.get(1, 0), len(src_name))
+            e_lens[2] = max(e_lens.get(2, 0), len(detail))
+    _apply_adaptive_widths(ws3, e_headers, [14, 18, 56], e_lens)
 
     # Optional command-specific tabs (/weeklycoin, /expand)
     if weekly:
         ws_w = wb.add_worksheet("Weekly")
         wh = ["Coin", "State", "Valid Slots", "Extreme Slots", "Below-70 Slots", "Days", "Peak 1D RSI", "Latest 1D RSI", "Latest 1W RSI"]
-        ww = [12, 20, 12, 13, 14, 8, 12, 13, 13]
-        setup_sheet(ws_w, "WEEKLY 7-DAY TRACKER", f"Time: {sched}   |   Coins: {len(weekly)}", wh, ww)
+        setup_sheet(ws_w, "WEEKLY 7-DAY TRACKER", f"Time: {sched}   |   Coins: {len(weekly)}", wh)
         for idx, row in enumerate(weekly):
             r = 4 + idx
             z = idx % 2
@@ -485,13 +597,13 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
                     ws_w.write_number(r, ci, val, f_txt_ctr[z])
                 else:
                     ws_w.write(r, ci, "-" if val is None else str(val), f_txt_ctr[z])
+        _apply_adaptive_widths(ws_w, wh, [12, 20, 12, 13, 14, 8, 12, 13, 13], {})
 
     if history:
         ws_h = wb.add_worksheet("History")
         hh = ["Time IST", "Coin", "Exchange", "Market", "Price", "Day %",
               "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1H", "MFI 4H", "MFI 1D", "MFI 1W", "Status"]
-        hw = [18, 10, 10, 8, 11, 9, 8, 8, 8, 8, 8, 8, 8, 8, 14]
-        setup_sheet(ws_h, "COIN HISTORY", f"Rows: {len(history)}", hh, hw)
+        setup_sheet(ws_h, "COIN HISTORY", f"Rows: {len(history)}", hh)
         for idx, row in enumerate(history):
             r = 4 + idx
             z = idx % 2
@@ -507,6 +619,7 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
                     ws_h.write_number(r, ci, float(val), f_price[z])
                 else:
                     ws_h.write(r, ci, str(val), f_txt_ctr[z])
+        _apply_adaptive_widths(ws_h, hh, [18, 10, 10, 8, 11, 9, 8, 8, 8, 8, 8, 8, 8, 8, 14], {})
 
     wb.close()
     return file
