@@ -100,15 +100,16 @@ class Exchange:
         future = market == "futures"
         found = {}
 
-        def add(base, symbol, price, turnover, factor=1, funding=None):
+        def add(base, symbol, price, turnover, factor=1, funding=None, oi_usd=None):
             base = "BTC" if base == "XBT" else base
-            price, turnover, funding = num(price), num(turnover), num(funding)
+            price, turnover, funding, oi_usd = num(price), num(turnover), num(funding), num(oi_usd)
             if not base: return
             if price is not None and price <= 0: price = None
+            if oi_usd is not None and oi_usd <= 0: oi_usd = None
             # Same-symbol identities are checked against the CMC universe separately.
             if base in found: raise ValueError("DUPLICATE_BASE_INSTRUMENT_"+base)
             found[base] = {"exchange":self.name,"market":market,"symbol":symbol,"coin":base,
-                "price":price,"turnover":turnover,"funding_rate":funding,"factor":num(factor),
+                "price":price,"turnover":turnover,"funding_rate":funding,"oi_usd":oi_usd,"factor":num(factor),
                 "status":"OK" if price else "TICKER_MISSING","captured_at":stamp()}
 
         if self.name == "Binance":
@@ -137,7 +138,7 @@ class Exchange:
                 if x.get("quoteCoin") != "USDT" or x.get("status") != "Trading": continue
                 if future and x.get("contractType") != "LinearPerpetual": continue
                 p = prices.get(x["symbol"],{})
-                add(x["baseCoin"],x["symbol"],p.get("lastPrice"),p.get("turnover24h"),funding=p.get("fundingRate") if future else None)
+                add(x["baseCoin"],x["symbol"],p.get("lastPrice"),p.get("turnover24h"),funding=p.get("fundingRate") if future else None,oi_usd=p.get("openInterestValue") if future else None)
         elif self.name == "OKX":
             kind = "SWAP" if future else "SPOT"
             instruments = self.get(market,"/api/v5/public/instruments",instType=kind)["data"]
@@ -164,7 +165,9 @@ class Exchange:
                 if future and x.get("type") != "perpetual": continue
                 if x.get("status") not in (None,"online","normal","live"): continue
                 p = prices.get(x["symbol"],{})
-                add(x["baseCoin"],x["symbol"],p.get("lastPrice"),p.get("turnover24h"),funding=p.get("fundingRate") if future else None)
+                lp, oi_raw = num(p.get("lastPrice")), num(p.get("openInterest"))
+                oi_val = num(p.get("openInterestUsd")) or (oi_raw * lp if (oi_raw and lp) else None)
+                add(x["baseCoin"],x["symbol"],p.get("lastPrice"),p.get("turnover24h"),funding=p.get("fundingRate") if future else None,oi_usd=oi_val if future else None)
         elif self.name == "Gate":
             instruments = self.get(market,"/futures/usdt/contracts" if future else "/spot/currency_pairs")
             prices = {x["contract" if future else "currency_pair"]:x for x in self.get(market,"/futures/usdt/tickers" if future else "/spot/tickers")}
@@ -174,14 +177,18 @@ class Exchange:
                 if not future and x.get("trade_status") != "tradable": continue
                 if future and x.get("type") != "direct": continue
                 p = prices.get(symbol,{})
-                add(symbol[:-5],symbol,p.get("last"),p.get("volume_24h_quote" if future else "quote_volume"),x.get("quanto_multiplier",1),funding=(p.get("funding_rate") or x.get("funding_rate")) if future else None)
+                lp_g, qm_g, ts_g = num(p.get("last")), num(x.get("quanto_multiplier",1)) or 1.0, num(p.get("total_size") or x.get("position_size"))
+                oi_g = (ts_g * qm_g * lp_g) if (future and ts_g and lp_g) else None
+                add(symbol[:-5],symbol,p.get("last"),p.get("volume_24h_quote" if future else "quote_volume"),x.get("quanto_multiplier",1),funding=(p.get("funding_rate") or x.get("funding_rate")) if future else None,oi_usd=oi_g)
         elif self.name == "KuCoin":
             if future:
                 for x in self.get(market,"/api/v1/contracts/active")["data"]:
                     if x.get("quoteCurrency") != "USDT" or x.get("settleCurrency") != "USDT" or x.get("isInverse"): continue
                     if x.get("status") != "Open" or x.get("marketType","CRYPTO") != "CRYPTO": continue
                     if x.get("assetClass","CRYPTO") != "CRYPTO": continue
-                    add(x["baseCurrency"],x["symbol"],x.get("lastTradePrice"),x.get("turnoverOf24h"),x.get("multiplier"),funding=x.get("fundingFeeRate"))
+                    lp_k, mult_k, oi_k = num(x.get("lastTradePrice")), num(x.get("multiplier")) or 1.0, num(x.get("openInterest"))
+                    oi_usd_k = (oi_k * mult_k * lp_k) if (oi_k and lp_k) else None
+                    add(x["baseCurrency"],x["symbol"],x.get("lastTradePrice"),x.get("turnoverOf24h"),x.get("multiplier"),funding=x.get("fundingFeeRate"),oi_usd=oi_usd_k)
             else:
                 prices = {x["symbol"]:x for x in self.get(market,"/api/v1/market/allTickers")["data"]["ticker"]}
                 for x in self.get(market,"/api/v2/symbols")["data"]:
