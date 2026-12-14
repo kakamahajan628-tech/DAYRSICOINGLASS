@@ -42,7 +42,9 @@ def public_json(base, path, headers=None, _deadline=None, _max_bytes=8*1024*1024
 
 # Binance spot market-data host matches BinanceProvider in the user's attached
 # square_desk/providers.py. The separate USDT-futures host is not a spot alias.
-BASES = {"Binance":("https://fapi.binance.com","https://data-api.binance.vision"),
+_BINANCE_PROXY = os.getenv("BINANCE_PROXY_URL", "").strip().rstrip("/")
+BASES = {"Binance":(_BINANCE_PROXY or os.getenv("BINANCE_FUTURES_BASE", "https://fapi.binance.com").rstrip("/"),
+                    _BINANCE_PROXY or os.getenv("BINANCE_SPOT_BASE", "https://data-api.binance.vision").rstrip("/")),
     "Bybit":("https://api.bybit.com",)*2, "OKX":("https://www.okx.com",)*2,
     "Bitget":("https://api.bitget.com",)*2, "Gate":("https://api.gateio.ws/api/v4",)*2,
     "KuCoin":("https://api-futures.kucoin.com","https://api.kucoin.com")}
