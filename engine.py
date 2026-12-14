@@ -421,6 +421,11 @@ class Engine:
             retained=retained[offset:]+retained[:offset]
             for symbol in retained:
                 record=watch[symbol]; name=record["exchange"]
+                if record.get("market") == "spot" and name in exchanges:
+                    fut_row = exchanges[name].catalog["futures"].get(symbol)
+                    if fut_row and fut_row.get("price"):
+                        record["market"], record["instrument"] = "futures", fut_row["symbol"]
+                        self.store.put_watch(symbol, record)
                 row=exchanges[name].select(symbol,(record["market"],record["instrument"]))
                 if row.get("price"):
                     target=(symbol,name,row["market"],row["symbol"])
