@@ -154,6 +154,52 @@ def format_sniper_alert(coin, score, reasons):
     ]
     return "\n".join(lines)
 
+def grade_sniper_record(rec, final_price):
+    entry = float(rec["entry_price"])
+    cur = float(final_price)
+    mn = min(float(rec.get("min_price") or cur), cur)
+    mx = max(float(rec.get("max_price") or cur), cur)
+    chg_24h = cur / entry - 1.0
+    max_drop = mn / entry - 1.0
+    max_up = mx / entry - 1.0
+    if max_drop <= -0.05 and max_up < 0.10:
+        verdict = "WIN"
+    elif chg_24h <= -0.03 and max_up < 0.12:
+        verdict = "WIN"
+    elif max_up >= 0.10 or chg_24h >= 0.03:
+        verdict = "LOSS"
+    else:
+        verdict = "FLAT"
+    return {
+        **rec, "checked_24h": True, "final_price": cur,
+        "min_price": mn, "max_price": mx,
+        "chg_24h": chg_24h, "max_drop": max_drop, "max_up": max_up,
+        "verdict": verdict,
+    }
+
+
+def format_scoreboard(records):
+    graded = [r for r in records if r.get("checked_24h")]
+    wins = sum(1 for r in graded if r.get("verdict") == "WIN")
+    losses = sum(1 for r in graded if r.get("verdict") == "LOSS")
+    flats = sum(1 for r in graded if r.get("verdict") == "FLAT")
+    decided = wins + losses
+    wr = f"{wins / decided:.0%}" if decided else "N/A"
+    return f"{wins}W / {losses}L / {flats}F (Win Rate: {wr})"
+
+
+def format_result_card(rec, all_records):
+    ep = rec.get("entry_price")
+    fp = rec.get("final_price")
+    pfmt = (lambda v: f"{v:.6f}" if v < 0.01 else f"{v:.4f}")
+    lines = [
+        f"24H RESULT CARD: {rec.get('symbol')} — {rec.get('verdict')}",
+        f"Alert: {pfmt(ep)} (Score {rec.get('score')}) -> 24h: {pfmt(fp)} ({rec.get('chg_24h', 0):+.1%})",
+        f"Best Drop: {rec.get('max_drop', 0):+.1%} | Max Squeeze: {rec.get('max_up', 0):+.1%}",
+        f"14-Day Scoreboard: {format_scoreboard(all_records)}",
+    ]
+    return "\n".join(lines)
+
 
 class Engine:
     def __init__(self, store, telegram=None, browser=None, market_loader=markets):
@@ -625,8 +671,52 @@ class Engine:
                 self.telegram.text(format_sniper_alert(coin, sc, reasons))
                 rec["last_sniper_at"] = now
                 self.store.put("watch", sym, rec)
+                if coin.get("price"):
+                    log_key = f"{int(now)}|{sym}"
+                    self.store.put("sniper_log", log_key, {
+                        "symbol": sym, "score": sc, "exchange": coin.get("exchange"),
+                        "market": coin.get("market"), "entry_price": float(coin["price"]),
+                        "peak_ref": coin.get("peak"), "alerted_at": now, "alerted_ist": stamp(now),
+                        "reasons": reasons[:4], "checked_24h": False,
+                        "min_price": float(coin["price"]), "max_price": float(coin["price"]),
+                    })
             except Exception:
                 pass
+        self.update_sniper_results(snapshot)
+
+    def update_sniper_results(self, snapshot):
+        now = time.time()
+        price_map = {}
+        for c in snapshot.get("coins") or []:
+            if c.get("symbol") and c.get("price"):
+                price_map[c["symbol"]] = float(c["price"])
+        for er in snapshot.get("exchange_rows") or []:
+            if er.get("coin") and er.get("price") and er["coin"] not in price_map:
+                price_map[er["coin"]] = float(er["price"])
+        recent = list(self.store.iter_records("sniper_log", after=now - 14 * 86400))
+        if not recent:
+            return
+        all_recs = [v for _, v in recent if isinstance(v, dict)]
+        for k, rec in recent:
+            if not isinstance(rec, dict) or rec.get("checked_24h"):
+                continue
+            sym = rec.get("symbol")
+            cur = price_map.get(sym)
+            if cur is None:
+                continue
+            rec["min_price"] = min(float(rec.get("min_price") or cur), cur)
+            rec["max_price"] = max(float(rec.get("max_price") or cur), cur)
+            age_s = now - float(rec.get("alerted_at") or now)
+            if age_s >= 86400:
+                graded = grade_sniper_record(rec, cur)
+                self.store.put("sniper_log", k, graded)
+                all_recs = [graded if r is rec else r for r in all_recs]
+                try:
+                    self.telegram.text(format_result_card(graded, all_recs))
+                except Exception:
+                    pass
+            else:
+                self.store.put("sniper_log", k, rec)
 
     def observations(self, symbol=None, after=0):
         rows = []
@@ -734,6 +824,29 @@ class Engine:
                 return self.telegram.text("SNIPER WATCH\nAbhi koi high-conviction setup (50+/100) nahi hai.")
             blocks = [format_sniper_alert(c, sc, r) for sc, r, c in ranked[:5]]
             return self.telegram.text("\n\n".join(blocks), buttons=True)
+        if command == "results":
+            now = time.time()
+            recent = [v for _, v in self.store.iter_records("sniper_log", after=now - 14 * 86400) if isinstance(v, dict)]
+            recent.sort(key=lambda r: -float(r.get("alerted_at") or 0))
+            if not recent:
+                return self.telegram.text("24H REPORT CARD\nAbhi tak koi Sniper Alert record nahi hua hai.")
+            graded = [r for r in recent if r.get("checked_24h")]
+            open_cnt = len(recent) - len(graded)
+            lines = [f"14-DAY BOT REPORT CARD", f"Scoreboard: {format_scoreboard(recent)} | Open (<24h): {open_cnt}"]
+            if graded:
+                avg_drop = sum(r.get("max_drop", 0) for r in graded) / len(graded)
+                avg_up = sum(r.get("max_up", 0) for r in graded) / len(graded)
+                lines.append(f"Avg Best Drop: {avg_drop:+.1%} | Avg Squeeze: {avg_up:+.1%}")
+            lines.append("")
+            for r in recent[:10]:
+                if r.get("checked_24h"):
+                    lines.append(f"{r['symbol']} ({r['score']}) -> {r['verdict']} | 24h {r['chg_24h']:+.1%} (Drop {r['max_drop']:+.1%} / Up {r['max_up']:+.1%})")
+                else:
+                    hrs = int((now - float(r.get("alerted_at") or now)) // 3600)
+                    ep = float(r["entry_price"])
+                    cur_drop = (float(r.get("min_price") or ep) / ep - 1)
+                    lines.append(f"{r['symbol']} ({r['score']}) -> OPEN ({hrs}h) | Best Drop so far {cur_drop:+.1%}")
+            return self.telegram.text("\n".join(lines), buttons=True)
         if command in ("top","below70"):
             latest=self.snapshot() or {}
             if command=="top":
