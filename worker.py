@@ -85,19 +85,26 @@ def main(role=None):
                 while not heartbeat_stop.is_set():
                     try: store.put("meta",role+"_heartbeat",{"epoch":time.time(),"owner":owner})
                     except Exception: pass
-                    heartbeat_stop.wait(15)
+                    heartbeat_stop.wait(60)
             thread=threading.Thread(target=heartbeat,daemon=True); thread.start()
             try:
                 last_recovery=0
+                last_maint_check=0
                 while not stop.is_set():
-                    if role=="scanner" and time.monotonic()-last_recovery>=30:
-                        recover_interrupted(store,health); last_recovery=time.monotonic()
-                    kinds=("scan",) if role=="scanner" else ("command","maintenance")
+                    now_m=time.monotonic()
+                    if role=="scanner" and now_m-last_recovery>=300:
+                        recover_interrupted(store,health); last_recovery=now_m
+                    if role=="scanner":
+                        kinds=("scan",)
+                    elif now_m-last_maint_check>=300:
+                        kinds=("command","maintenance"); last_maint_check=now_m
+                    else:
+                        kinds=("command",)
                     job=None
                     for kind in kinds:
                         job=store.claim(kind,owner,engine.budget+300 if kind=="scan" else 1800)
                         if job: break
-                    if not job: stop.wait(1); continue
+                    if not job: stop.wait(15 if role=="scanner" else 5); continue
                     try:
                         result=execute(engine,health,job,role)
                         # BUSY is safe to retry after this claim expires; never
