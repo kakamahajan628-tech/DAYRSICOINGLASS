@@ -37,6 +37,124 @@ def parse_command(text):
     return command, parts[1].strip() if len(parts)>1 else ""
 
 
+
+def sniper_score(coin, btc_regime=None):
+    """0-100 conviction score for high-probability Top-Down exhaustion setups (0 extra API calls)."""
+    m = coin.get("metrics") or {}
+    r1h = (m.get("1h") or {}).get("rsi")
+    p1h = (m.get("1h") or {}).get("previous_rsi")
+    r4h = (m.get("4h") or {}).get("rsi")
+    p4h = (m.get("4h") or {}).get("previous_rsi")
+    r1d = (m.get("1d") or {}).get("rsi")
+    r1w = (m.get("1w") or {}).get("rsi")
+    m1d = (m.get("1d") or {}).get("mfi")
+    m1w = (m.get("1w") or {}).get("mfi")
+    vol = coin.get("turnover")
+    fund = coin.get("funding_rate")
+    prem = coin.get("prem_pct")
+    oi_chg = coin.get("oi_chg")
+    from_peak = coin.get("from_peak")
+    vol_x = (m.get("1h") or {}).get("vol_ratio") or (m.get("4h") or {}).get("vol_ratio")
+
+    # Hard disqualifiers: prevent thin-liquidity, squeeze-trap, and late-dump alerts
+    if vol is not None and float(vol) < 3_000_000:
+        return 0, ["Low Volume (<$3M)"]
+    if fund is not None and float(fund) <= -0.0003:
+        return 0, ["Short Squeeze Trap (Neg Funding)"]
+    if prem is not None and float(prem) <= -0.003:
+        return 0, ["Short Squeeze Trap (Neg Prem)"]
+    if from_peak is not None and float(from_peak) < -0.25:
+        return 0, ["Already Dumped (>25% off Peak)"]
+    macro_hot = (r1d is not None and r1d >= 70) or (r1w is not None and r1w >= 70)
+    if not macro_hot:
+        return 0, []
+    short_cool = (r1h is not None and r1h < 70) or (r4h is not None and r4h < 70)
+    if not short_cool:
+        return 0, []
+
+    score, reasons = 0, []
+    # 1. Macro Heat (max 30)
+    if (r1d is not None and r1d >= 80) or (r1w is not None and r1w >= 80):
+        score += 30; reasons.append("1D/1W Red (80+)")
+    else:
+        score += 20; reasons.append("1D/1W Hot (70+)")
+
+    # 2. Short-Term Cooling Trigger (max 25)
+    both_cool = (r1h is not None and r1h < 70) and (r4h is not None and r4h < 70)
+    falling = ((r1h is not None and p1h is not None and r1h < p1h - 0.3)
+               or (r4h is not None and p4h is not None and r4h < p4h - 0.3))
+    if both_cool:
+        score += 20; reasons.append("1H+4H <70")
+    else:
+        score += 12; reasons.append("1H/4H Cooling")
+    if falling:
+        score += 5; reasons.append("RSI Falling")
+
+    # 3. MFI Exhaustion (max 15)
+    if (m1d is not None and m1d >= 80) or (m1w is not None and m1w >= 80):
+        score += 15; reasons.append("MFI 80+")
+    elif (m1d is not None and m1d >= 70) or (m1w is not None and m1w >= 70):
+        score += 8; reasons.append("MFI 70+")
+
+    # 4. Futures Long Crowding (max 15)
+    if fund is not None and float(fund) >= 0.0003:
+        score += 10; reasons.append("Crowded Longs (Fund)")
+    elif fund is not None and float(fund) > 0:
+        score += 5
+    if prem is not None and float(prem) >= 0.003:
+        score += 5; reasons.append("Perp Prem+")
+    elif prem is not None and float(prem) >= 0.001:
+        score += 3
+
+    # 5. OI Drain / Vol Exhaustion / BTC Context (max 15)
+    if oi_chg is not None and float(oi_chg) <= -0.015:
+        score += 7; reasons.append("OI Draining")
+    if vol_x is not None and (float(vol_x) <= 0.7 or float(vol_x) >= 3.0):
+        score += 5; reasons.append("Vol Exhaustion" if float(vol_x) <= 0.7 else "Vol Climax")
+    btc_gain = (btc_regime or {}).get("day_gain")
+    if btc_gain is None or float(btc_gain) < 0.015:
+        score += 3
+
+    return min(100, score), reasons
+
+
+def _fmt_compact_usd(v):
+    if v is None: return "-"
+    v = float(v)
+    if v >= 1e9: return f"${v/1e9:.2f}B"
+    if v >= 1e6: return f"${v/1e6:.1f}M"
+    if v >= 1e3: return f"${v/1e3:.0f}K"
+    return f"${v:.0f}"
+
+
+def format_sniper_alert(coin, score, reasons):
+    m = coin.get("metrics") or {}
+    def rv(tf):
+        v = (m.get(tf) or {}).get("rsi")
+        return f"{v:.1f}" if v is not None else "-"
+    p = coin.get("price")
+    pk = coin.get("peak")
+    fp = coin.get("from_peak")
+    p_str = f"{p:.6f}" if (p is not None and p < 0.01) else (f"{p:.4f}" if p is not None else "-")
+    pk_str = f"{pk:.6f}" if (pk is not None and pk < 0.01) else (f"{pk:.4f}" if pk is not None else "-")
+    fp_str = f"{fp:+.1%}" if fp is not None else "-"
+    fund = coin.get("funding_rate")
+    prem = coin.get("prem_pct")
+    oi_s = _fmt_compact_usd(coin.get("oi_usd"))
+    if coin.get("oi_chg") is not None:
+        oi_s += f" ({coin['oi_chg']:+.1%})"
+    lines = [
+        f"SNIPER WATCH: {coin.get('symbol')} ({score}/100)",
+        f"{coin.get('exchange')} {str(coin.get('market','')).title()} | Price: {p_str} | Peak: {pk_str} ({fp_str})",
+        f"RSI  1W: {rv('1w')} | 1D: {rv('1d')} | 4H: {rv('4h')} | 1H: {rv('1h')}",
+        f"Vol: {_fmt_compact_usd(coin.get('turnover'))} | OI: {oi_s}"
+        + (f" | Fund: {fund:+.3%}" if fund is not None else "")
+        + (f" | Prem: {prem:+.2%}" if prem is not None else ""),
+        "Why: " + ", ".join(reasons[:6]),
+    ]
+    return "\n".join(lines)
+
+
 class Engine:
     def __init__(self, store, telegram=None, browser=None, market_loader=markets):
         self.store,self.telegram = store,telegram
@@ -435,6 +553,7 @@ class Engine:
             self.store.put("run",key,run)
             if not self.store.renew("scan",120): raise ValueError("SCAN_LEASE_LOST")
             self.deliver(key,snapshot,run)
+            self.send_sniper_alerts(snapshot)
             return snapshot["status"]
         except Exception as error:
             # Preserve diagnosis without connection URLs or Telegram tokens.
@@ -481,6 +600,33 @@ class Engine:
             self.store.put("run",key,run)
         finally:
             if file.exists(): file.unlink()
+
+    def send_sniper_alerts(self, snapshot):
+        if os.getenv("SNIPER_ALERTS_ENABLED", "true").lower() != "true":
+            return
+        min_score = int(os.getenv("SNIPER_MIN_SCORE", "80"))
+        cooldown_s = int(float(os.getenv("SNIPER_COOLDOWN_HOURS", "6")) * 3600)
+        now = time.time()
+        btc_regime = (snapshot.get("sources") or {}).get("BTC regime")
+        scored = []
+        for coin in snapshot.get("coins") or []:
+            sc, reasons = sniper_score(coin, btc_regime)
+            if sc >= min_score:
+                scored.append((sc, reasons, coin))
+        scored.sort(key=lambda x: (-x[0], x[2].get("symbol", "")))
+        for sc, reasons, coin in scored[:3]:
+            sym = coin.get("symbol")
+            if not sym:
+                continue
+            rec = self.store.get("watch", sym) or {}
+            if now - float(rec.get("last_sniper_at") or 0) < cooldown_s:
+                continue
+            try:
+                self.telegram.text(format_sniper_alert(coin, sc, reasons))
+                rec["last_sniper_at"] = now
+                self.store.put("watch", sym, rec)
+            except Exception:
+                pass
 
     def observations(self, symbol=None, after=0):
         rows = []
@@ -575,6 +721,19 @@ class Engine:
         if command=="health":
             from health import daily_health
             return self.telegram.text(json.dumps(daily_health(self.store),indent=2))
+        if command == "sniper":
+            latest = self.snapshot() or {}
+            btc_regime = (latest.get("sources") or {}).get("BTC regime")
+            ranked = []
+            for c in latest.get("coins") or []:
+                sc, reasons = sniper_score(c, btc_regime)
+                if sc >= 50:
+                    ranked.append((sc, reasons, c))
+            ranked.sort(key=lambda x: (-x[0], x[2].get("symbol", "")))
+            if not ranked:
+                return self.telegram.text("SNIPER WATCH\nAbhi koi high-conviction setup (50+/100) nahi hai.")
+            blocks = [format_sniper_alert(c, sc, r) for sc, r, c in ranked[:5]]
+            return self.telegram.text("\n\n".join(blocks), buttons=True)
         if command in ("top","below70"):
             latest=self.snapshot() or {}
             if command=="top":
