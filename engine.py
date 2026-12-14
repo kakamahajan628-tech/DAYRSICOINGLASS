@@ -185,7 +185,7 @@ class Engine:
             # Tickers are captured before 06:00 baseline work, then compacted
             # before Chromium starts. Retained coins outside today's500 stay.
             needed={c["symbol"] for c in universe["coins"]} if valid_universe else set()
-            needed.update(self.active())
+            needed.update(self.active()); needed.add("BTC")
             research_tracks={k:v for k,v in self.store.iter_records("research_track",after=start-8*86400)}
             needed.update(v["coin"] for v in research_tracks.values())
             baseline_keys=set()
@@ -196,6 +196,20 @@ class Engine:
                     baseline_keys.update("|".join((name,market,row["symbol"])) for row in exchange.catalog[market].values())
             if baseline:
                 baseline={**baseline,"prices":{k:v for k,v in baseline["prices"].items() if k in baseline_keys}}
+            btc_price = btc_gain = None
+            for ex_name in ("OKX", "Gate", "Bitget", "Binance", "KuCoin", "Bybit"):
+                ex_obj = exchanges.get(ex_name)
+                if not ex_obj: continue
+                b_row = ex_obj.catalog["futures"].get("BTC") or ex_obj.catalog["spot"].get("BTC")
+                if b_row and b_row.get("price"):
+                    btc_price = b_row["price"]
+                    bk = "|".join((ex_name, b_row["market"], b_row["symbol"]))
+                    b_base = (baseline or {}).get("prices", {}).get(bk)
+                    if b_base and b_base.get("price"):
+                        btc_gain = btc_price / b_base["price"] - 1
+                    break
+            if btc_price is not None:
+                snapshot["sources"]["BTC regime"] = {"price": btc_price, "day_gain": btc_gain}
             release_memory()
             try:
                 if os.getenv("COINGLASS_ENABLED","false").lower()!="true":
@@ -325,7 +339,16 @@ class Engine:
                 if stale_below:
                     priority = (priority if below else "BELOW 70") + " (last valid: " + ",".join(stale_below) + ")"
                 if breaks: priority = "NEW " + priority
-                coin = {**record, "price": price, "day_gain": row.get("day_gain"), "turnover": row.get("turnover"), "funding_rate": row.get("funding_rate"), "metrics": metric, "coinglass": cg.get(symbol, {}),
+                fut_p = row.get("price") if row.get("market") == "futures" else next((exchanges[e].catalog["futures"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["futures"].get(symbol, {}).get("price")), None)
+                spot_p = exchanges[name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
+                prem_pct = (fut_p / spot_p - 1) if (fut_p and spot_p and spot_p > 0) else None
+                oi_usd = row.get("oi_usd") or next((exchanges[e].catalog["futures"].get(symbol, {}).get("oi_usd") for e in EXCHANGES if exchanges[e].catalog["futures"].get(symbol, {}).get("oi_usd")), None)
+                prev_oi = record.get("last_oi")
+                oi_chg = (oi_usd / prev_oi - 1) if (oi_usd and prev_oi and prev_oi > 0) else None
+                if oi_usd: record["last_oi"] = oi_usd
+                coin = {**record, "price": price, "day_gain": row.get("day_gain"), "turnover": row.get("turnover"),
+                    "funding_rate": row.get("funding_rate"), "oi_usd": oi_usd, "oi_chg": oi_chg, "prem_pct": prem_pct,
+                    "metrics": metric, "coinglass": cg.get(symbol, {}),
                     "since_entry": price / record["entry_price"] - 1 if price else None, "from_peak": price / record["peak"] - 1 if price else None,
                     "updated_at": row.get("captured_at"), "priority": priority, "gainer_exchanges": ranks.get(symbol, []),
                     "status": "OK" if all(tf in metric for tf in RULE_FRAMES) and not [e for e in errors if not e.startswith("1w:")] and price else "PARTIAL: " + ";".join([e for e in errors if not e.startswith("1w:")] or [row.get("status", "MISSING")])}
@@ -336,6 +359,9 @@ class Engine:
                 for exchange_name in EXCHANGES:
                     detail = dict(selected[(symbol, exchange_name)])
                     detail["coinglass"] = cg.get(symbol, {})
+                    if detail.get("market") == "futures" and detail.get("price"):
+                        sp = exchanges[exchange_name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
+                        if sp and sp > 0: detail["prem_pct"] = detail["price"] / sp - 1
                     if detail.get("price") and (symbol in watch or exchange_name in ranks.get(symbol, [])):
                         values, detail_errors = computed.get((symbol, exchange_name, detail["market"], detail["symbol"]), (None, None))
                         if values is None: values, detail_errors = {}, ["NOT_REQUESTED"]
