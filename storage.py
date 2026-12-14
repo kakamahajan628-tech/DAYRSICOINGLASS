@@ -13,7 +13,7 @@ class Store:
             url = "postgresql+psycopg://"+url[len("postgres://"):]
         elif url.startswith("postgresql://"):
             url = "postgresql+psycopg://"+url[len("postgresql://"):]
-        options = {"pool_pre_ping": True, "hide_parameters": True,
+        options = {"pool_pre_ping": False, "pool_recycle": 300, "hide_parameters": True,
                    "json_serializer": lambda data: json.dumps(data, allow_nan=False)}
         if url.startswith("sqlite"):
             options["connect_args"] = {"check_same_thread": False, "timeout": 30}
