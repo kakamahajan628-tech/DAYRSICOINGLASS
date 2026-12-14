@@ -145,6 +145,12 @@ class Exchange:
             kind = "SWAP" if future else "SPOT"
             instruments = self.get(market,"/api/v5/public/instruments",instType=kind)["data"]
             prices = {x["instId"]:x for x in self.get(market,"/api/v5/market/tickers",instType=kind)["data"]}
+            oi_map = {}
+            if future:
+                try:
+                    oi_map = {x["instId"]:x for x in self.get(market,"/api/v5/public/open-interest",instType="SWAP")["data"]}
+                except Exception:
+                    oi_map = {}
             for x in instruments:
                 if x.get("state") != "live": continue
                 if future and (x.get("settleCcy") != "USDT" or x.get("ctType") != "linear"): continue
@@ -155,7 +161,12 @@ class Exchange:
                 lp = num(p.get("last"))
                 vc = num(p.get("volCcy24h"))
                 turn = (vc * lp if (vc is not None and lp is not None) else None) if future else vc
-                add(base,x["instId"],p.get("last"),turn)
+                oi_okx = None
+                if future:
+                    oi_r = oi_map.get(x["instId"],{})
+                    oi_ccy = num(oi_r.get("oiCcy"))
+                    oi_okx = num(oi_r.get("oiUsd")) or ((oi_ccy * lp) if (oi_ccy is not None and lp is not None) else None)
+                add(base,x["instId"],p.get("last"),turn,oi_usd=oi_okx)
         elif self.name == "Bitget":
             category = "USDT-FUTURES" if future else "SPOT"
             instruments = self.get(market,"/api/v3/market/instruments",category=category)["data"]
@@ -198,6 +209,30 @@ class Exchange:
                     p = prices.get(x["symbol"],{})
                     add(x["baseCurrency"],x["symbol"],p.get("last"),p.get("volValue"))
         return found
+
+    def fill_binance_oi(self, symbols):
+        if self.name != "Binance" or "futures" in self.errors:
+            return
+        targets = [
+            (s, self.catalog["futures"][s])
+            for s in symbols
+            if s in self.catalog["futures"]
+            and self.catalog["futures"][s].get("price")
+            and self.catalog["futures"][s].get("oi_usd") is None
+        ]
+        if not targets:
+            return
+        def one(item):
+            _, row = item
+            try:
+                res = self.get("futures", "/fapi/v1/openInterest", symbol=row["symbol"])
+                qty = num(res.get("openInterest"))
+                if qty is not None and qty > 0 and row.get("price"):
+                    row["oi_usd"] = qty * row["price"]
+            except Exception:
+                pass
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="bn_oi") as pool:
+            list(pool.map(one, targets))
 
     def select(self, coin, pinned=None):
         allow_spot_fallback = os.getenv("ALLOW_SPOT_FALLBACK", "true").lower() == "true"
