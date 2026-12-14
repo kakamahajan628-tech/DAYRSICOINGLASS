@@ -482,14 +482,28 @@ class Engine:
             for symbol, record in sorted(watch.items()):
                 if (latest_watch_db.get(symbol) or {}).get("suppressed"): continue
                 name = record["exchange"]
-                row = dict(exchanges[name].select(symbol, (record["market"], record["instrument"])))
+                use_market, use_inst = record["market"], record["instrument"]
+                row = dict(exchanges[name].select(symbol, (use_market, use_inst)))
+                metric, errors = computed.get((symbol, name, use_market, use_inst), ({}, ["RULE_SOURCE_UNAVAILABLE"]))
+                # Auto venue-fallback when pinned exchange is temporarily down/418/geo-blocked (0 extra API calls).
+                if row.get("price") is None or not all(tf in metric for tf in RULE_FRAMES):
+                    for fb_name in ("Bybit", "OKX", "Gate", "Bitget", "KuCoin", "Binance"):
+                        if fb_name == name or fb_name not in exchanges:
+                            continue
+                        fb_row = selected.get((symbol, fb_name)) or dict(exchanges[fb_name].select(symbol))
+                        if not fb_row.get("price"):
+                            continue
+                        fb_m, fb_e = computed.get((symbol, fb_name, fb_row["market"], fb_row["symbol"]), ({}, ["RULE_SOURCE_UNAVAILABLE"]))
+                        if all(tf in fb_m for tf in RULE_FRAMES):
+                            name, use_market, use_inst = fb_name, fb_row["market"], fb_row["symbol"]
+                            row, metric, errors = dict(fb_row), fb_m, fb_e
+                            break
                 baseline_row = selected.get((symbol, name), {})
-                base_key = "|".join((name, record["market"], record["instrument"]))
+                base_key = "|".join((name, use_market, use_inst))
                 base = (baseline or {}).get("prices", {}).get(base_key)
-                row["day_gain"] = row["price"] / base["price"] - 1 if base and row.get("price") else None
+                row["day_gain"] = row["price"] / base["price"] - 1 if base and row.get("price") else row.get("day_gain")
                 if row.get("symbol") == baseline_row.get("symbol") and row.get("market") == baseline_row.get("market"):
                     row["rank"] = baseline_row.get("rank")
-                metric, errors = computed.get((symbol, name, record["market"], record["instrument"]), ({}, ["RULE_SOURCE_UNAVAILABLE"]))
                 price = row.get("price")
                 if price: record["peak"] = max(record["peak"], price)
                 current = {tf: metric.get(tf, {}).get("rsi") for tf in FRAMES}
@@ -510,7 +524,7 @@ class Engine:
                 prev_oi = record.get("last_oi")
                 oi_chg = (oi_usd / prev_oi - 1) if (oi_usd and prev_oi and prev_oi > 0) else None
                 if oi_usd: record["last_oi"] = oi_usd
-                coin = {**record, "price": price, "day_gain": row.get("day_gain"), "turnover": row.get("turnover"),
+                coin = {**record, "exchange": name, "market": use_market, "instrument": use_inst, "price": price, "day_gain": row.get("day_gain"), "turnover": row.get("turnover"),
                     "funding_rate": row.get("funding_rate"), "oi_usd": oi_usd, "oi_chg": oi_chg, "prem_pct": prem_pct,
                     "metrics": metric, "coinglass": cg.get(symbol, {}),
                     "since_entry": price / record["entry_price"] - 1 if price else None, "from_peak": price / record["peak"] - 1 if price else None,
