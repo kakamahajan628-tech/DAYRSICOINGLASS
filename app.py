@@ -61,20 +61,26 @@ class Service:
                 self.engine=None; LOG.error("Frontend initialization: %s",type(error).__name__); self.stop.wait(15)
 
     def scheduler(self):
+        last_maint_day=None
+        last_slot_enqueued=None
         while not self.stop.is_set():
             try:
                 store=self.engine.store; now=time.time(); info=slot_info(now)
-                if not store.get("run",info["key"]): self.enqueue(("scan",info))
-                if now-day_start(now)>=300: self.enqueue(("maintenance",{"day":info["day"]}),"maintenance:"+info["day"])
+                if info["key"]!=last_slot_enqueued:
+                    if not store.get("run",info["key"]): self.enqueue(("scan",info))
+                    last_slot_enqueued=info["key"]
+                if now-day_start(now)>=300 and info["day"]!=last_maint_day:
+                    self.enqueue(("maintenance",{"day":info["day"]}),"maintenance:"+info["day"])
+                    last_maint_day=info["day"]
                 store.put("meta","frontend_heartbeat",{"epoch":now,"telegram":self.bot_state})
-                if now-self.started>120:
+                if now-self.started>180:
                     from health import Health
                     health=Health(store,self.engine.telegram)
                     for role in ("scanner","commands"):
                         heartbeat=store.get("meta",role+"_heartbeat",{})
-                        health.incident(role+"_heartbeat",now-heartbeat.get("epoch",0)>90,role+" heartbeat is stale")
+                        health.incident(role+"_heartbeat",now-heartbeat.get("epoch",0)>180,role+" heartbeat is stale")
             except Exception as error: LOG.error("Scheduler: %s",type(error).__name__)
-            self.stop.wait(5)
+            self.stop.wait(60)
 
     def poll(self):
         store=self.engine.store; bot=self.engine.telegram
@@ -114,7 +120,7 @@ class Service:
     def ready(self):
         if not self.engine: return False
         try:
-            return all(time.time()-self.engine.store.get("meta",role+"_heartbeat",{}).get("epoch",0)<90 for role in ("scanner","commands"))
+            return all(time.time()-self.engine.store.get("meta",role+"_heartbeat",{}).get("epoch",0)<180 for role in ("scanner","commands"))
         except Exception: return False
 
 def handler_for(service):
