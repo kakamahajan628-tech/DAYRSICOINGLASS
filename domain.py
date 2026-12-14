@@ -122,7 +122,16 @@ def indicators(candles, frame, now, live=None):
     elif frame == "1w" and any((r["t"] - rows[0]["t"]) % seconds for r in rows):
         raise ValueError("MISALIGNED_CANDLE")
     closes = [r["c"] for r in rows]
+    vol_ratio = None
+    if len(rows) >= 22:
+        elapsed_frac = (now - rows[-1]["t"]) / seconds if live else 1.0
+        use_idx = -1 if elapsed_frac >= 0.35 else -2
+        ref_slice = rows[use_idx - 20:use_idx] if use_idx == -2 else rows[-21:-1]
+        avg_v = sum(r["v"] for r in ref_slice) / len(ref_slice) if ref_slice else 0.0
+        if avg_v > 0:
+            vol_ratio = round(rows[use_idx]["v"] / avg_v, 2)
     return {"rsi": rsi(closes), "previous_rsi": rsi(closes[:-1]), "mfi": mfi(rows),
+            "vol_ratio": vol_ratio,
             "bar_open": rows[-1]["t"], "bar_close": rows[-1]["t"] + seconds,
             "close": rows[-1]["c"], "high": rows[-1]["h"], "low": rows[-1]["l"],
             "volume_base": rows[-1]["v"], "history_bars": len(rows), "live": live, "candles": rows[-8:]}
