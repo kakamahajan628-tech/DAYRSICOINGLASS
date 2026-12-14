@@ -511,6 +511,8 @@ class Engine:
                         if not self.store.put_watch(symbol,record): continue
                         watch[symbol] = record
                         break
+            if "Binance" in exchanges and hasattr(exchanges["Binance"], "fill_binance_oi"):
+                exchanges["Binance"].fill_binance_oi(set(watch) | set(ranks))
             latest_watch_db = self.store.get_many("watch", list(watch))
             watch_updates = []
             for symbol, record in sorted(watch.items()):
@@ -556,11 +558,11 @@ class Engine:
                 prem_pct = (fut_p / spot_p - 1) if (fut_p and spot_p and spot_p > 0) else None
                 cum_vol, cum_oi = consolidate_market_stats(symbol, price, exchanges)
                 oi_usd = cum_oi if cum_oi is not None else row.get("oi_usd")
-                prev_oi = record.get("last_oi") if record.get("oi_mode") == "cum6" else None
+                prev_oi = record.get("last_oi") if record.get("oi_mode") == "cum6_full" else None
                 oi_chg = (oi_usd / prev_oi - 1) if (oi_usd and prev_oi and prev_oi > 0) else None
                 if oi_usd:
                     record["last_oi"] = oi_usd
-                    record["oi_mode"] = "cum6"
+                    record["oi_mode"] = "cum6_full"
                 coin = {**record, "exchange": name, "market": use_market, "instrument": use_inst, "price": price, "day_gain": row.get("day_gain"), "turnover": cum_vol if cum_vol is not None else row.get("turnover"),
                     "funding_rate": row.get("funding_rate"), "oi_usd": oi_usd, "oi_chg": oi_chg, "prem_pct": prem_pct,
                     "metrics": metric, "coinglass": cg.get(symbol, {}),
