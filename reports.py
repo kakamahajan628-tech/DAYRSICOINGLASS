@@ -1,5 +1,5 @@
 """Clean, adaptive Pro Trader Excel report generator (Microstructure Edge + single-green palette + Errors tab)."""
-from datetime import dat
+from datetime import datetime
 from zoneinfo import ZoneInfo
 import xlsxwriter
 from domain import EXCHANGES
@@ -68,17 +68,33 @@ def _fmt_usd_compact(val):
     return f"${v:.0f}"
 
 
-def _fmt_oi(oi_usd, oi_chg=None):
-    if oi_usd is None:
+def _fmt_val_rate(val, chg=None):
+    if val is None:
         return "-", None
-    base = _fmt_usd_compact(oi_usd)
-    arrow = ""
-    if oi_chg is not None:
-        if oi_chg >= 0.015:
-            arrow = " ↑"
-        elif oi_chg <= -0.015:
-            arrow = " ↓"
-    return base + arrow, oi_chg
+    base = _fmt_usd_compact(val)
+    if base == "-":
+        return "-", None
+    if chg is not None:
+        pct = float(chg) * 100.0
+        sign = "+" if pct > 0 else ""
+        return f"{base} ({sign}{pct:.1f}%)", chg
+    return base, None
+
+
+def _fmt_supply(circ, max_s):
+    def compact_n(v):
+        if v is None:
+            return None
+        v = float(v)
+        if v >= 1e12: return f"{v / 1e12:.1f}T"
+        if v >= 1e9: return f"{v / 1e9:.2f}B" if v < 10e9 else f"{v / 1e9:.1f}B"
+        if v >= 1e6: return f"{v / 1e6:.1f}M"
+        if v >= 1e3: return f"{v / 1e3:.0f}K"
+        return f"{v:.0f}"
+    c_s, m_s = compact_n(circ), compact_n(max_s)
+    if c_s and m_s:
+        return f"{c_s}/{m_s}"
+    return c_s or m_s or "-"
 
 
 def _fmt_age(entered_at, now_epoch):
@@ -100,12 +116,14 @@ def _fmt_btc_banner(sources):
     btc = (sources or {}).get("BTC regime") or {}
     p = btc.get("price")
     g = btc.get("day_gain")
+    fng = (sources or {}).get("Fear & Greed")
+    fng_str = f"   |   F&G: {fng['value']} ({fng['label']})" if isinstance(fng, dict) and fng.get("value") is not None else ""
     if p is None:
-        return ""
+        return fng_str
     if g is None:
-        return f"   |   BTC: ${p:,.0f}"
+        return f"   |   BTC: ${p:,.0f}{fng_str}"
     tag = "BULLISH" if g >= 0.015 else ("DUMP" if g <= -0.015 else "NEUTRAL")
-    return f"   |   BTC: ${p:,.0f} ({g:+.1%} {tag})"
+    return f"   |   BTC: ${p:,.0f} ({g:+.1%} {tag}){fng_str}"
 
 
 def _setup_tag(metrics):
@@ -263,14 +281,23 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
             return f_prem_amb
         return f_prem_neu[z]
 
-    def oi_fmt(chg, z):
+    def rate_fmt(chg, z):
         if chg is None:
             return f_vol[z]
-        if chg >= 0.03:      # OI surging >= +3% in 30m
-            return f_oi_red
-        if chg <= -0.03:     # OI draining <= -3% in 30m (longs closing!)
+        if chg >= 0.02:
             return f_oi_grn
+        if chg <= -0.02:
+            return f_oi_red
         return f_vol[z]
+
+    def oi_mcap_fmt(val, z):
+        if val is None:
+            return f_pct_neu[z]
+        if val >= 0.50:
+            return f_pct_red
+        if val >= 0.25:
+            return f_fund_amb
+        return f_pct_neu[z]
 
     def volx_fmt(val, z):
         if val is None:
@@ -355,10 +382,16 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
 
     w_headers = [
         "Coin", "Setup", "Source", "Price", "Peak", "Day %", "Peak %",
-        "Vol 24h", "OI", "Fund %", "Prem %", "Vol x",
-        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "MFI 1W", "Age",
+        "MCap", "FDV", "Spot Vol", "Fut Vol", "OI", "OI/MCap",
+        "Fund %", "Prem %", "Vol x",
+        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "MFI 1W", "Supply", "Age",
     ]
-    w_min_w = [9.5, 13, 12, 10, 10, 7.5, 7.5, 8.5, 9.5, 8.5, 8, 6.5, 8.5, 8.5, 7.5, 7.5, 7.5, 7.5, 5.5]
+    w_min_w = [
+        9.5, 13, 12, 10, 10, 7.5, 7.5,
+        8.5, 8.5, 14, 14, 14, 8.5,
+        8.5, 8, 6.5,
+        8.5, 8.5, 7.5, 7.5, 7.5, 7.5, 11, 5.5,
+    ]
     w_lens = {}
     ws1 = wb.add_worksheet("Watchlist")
     setup_sheet(
@@ -374,16 +407,24 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         ws1.set_row(r, 20)
         sym = c.get("symbol", "")
         m = c.get("metrics") or {}
-        vol = c.get("turnover") if c.get("turnover") is not None else venue_vol.get(sym)
-        fund = c.get("funding_rate") if c.get("funding_rate") is not None else venue_fund.get(sym)
+        mcap = c.get("mcap")
+        fdv = c.get("fdv")
+        spot_vol, spot_chg = c.get("spot_vol"), c.get("spot_vol_chg")
+        fut_vol, fut_chg = c.get("fut_vol"), c.get("fut_vol_chg")
         oi_usd = c.get("oi_usd") if c.get("oi_usd") is not None else venue_oi.get(sym)
         oi_chg = c.get("oi_chg")
+        oi_mcap = c.get("oi_mcap")
+        fund = c.get("funding_rate") if c.get("funding_rate") is not None else venue_fund.get(sym)
         prem = c.get("prem_pct") if c.get("prem_pct") is not None else venue_prem.get(sym)
         vol_x = (m.get("1h") or {}).get("vol_ratio") or (m.get("4h") or {}).get("vol_ratio")
 
         src_txt = _short_source(c.get("exchange"), c.get("market"))
-        vol_txt = _fmt_usd_compact(vol)
-        oi_txt, _ = _fmt_oi(oi_usd, oi_chg)
+        mcap_txt = _fmt_usd_compact(mcap)
+        fdv_txt = _fmt_usd_compact(fdv)
+        svol_txt, _ = _fmt_val_rate(spot_vol, spot_chg)
+        fvol_txt, _ = _fmt_val_rate(fut_vol, fut_chg)
+        oi_txt, _ = _fmt_val_rate(oi_usd, oi_chg)
+        sup_txt = _fmt_supply(c.get("circ_supply"), c.get("max_supply"))
         age_txt = _fmt_age(c.get("entered_at"), now_epoch)
 
         ws1.write(r, 0, sym, f_coin[z])
@@ -402,39 +443,48 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         else:
             ws1.write(r, 6, "-", f_txt_ctr[z])
 
-        ws1.write(r, 7, vol_txt, f_vol[z])
-        ws1.write(r, 8, oi_txt, oi_fmt(oi_chg, z))
+        ws1.write(r, 7, mcap_txt, f_vol[z])
+        ws1.write(r, 8, fdv_txt, f_vol[z])
+        ws1.write(r, 9, svol_txt, rate_fmt(spot_chg, z))
+        ws1.write(r, 10, fvol_txt, rate_fmt(fut_chg, z))
+        ws1.write(r, 11, oi_txt, rate_fmt(oi_chg, z))
+
+        if oi_mcap is not None:
+            ws1.write_number(r, 12, float(oi_mcap), oi_mcap_fmt(float(oi_mcap), z))
+        else:
+            ws1.write(r, 12, "-", f_txt_ctr[z])
 
         if fund is not None:
-            ws1.write_number(r, 9, float(fund), fund_fmt(fund, z))
+            ws1.write_number(r, 13, float(fund), fund_fmt(fund, z))
         else:
-            ws1.write(r, 9, "-", f_txt_ctr[z])
+            ws1.write(r, 13, "-", f_txt_ctr[z])
 
         if prem is not None:
-            ws1.write_number(r, 10, float(prem), prem_fmt(prem, z))
+            ws1.write_number(r, 14, float(prem), prem_fmt(prem, z))
         else:
-            ws1.write(r, 10, "-", f_txt_ctr[z])
+            ws1.write(r, 14, "-", f_txt_ctr[z])
 
         if vol_x is not None:
-            ws1.write(r, 11, f"{float(vol_x):.1f}x", volx_fmt(float(vol_x), z))
+            ws1.write(r, 15, f"{float(vol_x):.1f}x", volx_fmt(float(vol_x), z))
         else:
-            ws1.write(r, 11, "-", f_txt_ctr[z])
+            ws1.write(r, 15, "-", f_txt_ctr[z])
 
         s1h, v1h = _rsi_arrow_str(m.get("1h"))
         s4h, v4h = _rsi_arrow_str(m.get("4h"))
-        ws1.write(r, 12, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
-        ws1.write(r, 13, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
+        ws1.write(r, 16, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
+        ws1.write(r, 17, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
 
-        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 14):
+        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 18):
             v = (m.get(tf) or {}).get(key)
             if v is not None:
                 ws1.write_number(r, ci, float(v), heat_fmt(v, z))
             else:
                 ws1.write(r, ci, "-", f_txt_ctr[z])
 
-        ws1.write(r, 18, age_txt, f_src[z])
+        ws1.write(r, 22, sup_txt, f_src[z])
+        ws1.write(r, 23, age_txt, f_src[z])
 
-        for ci, txt in ((0, sym), (1, tag), (2, src_txt), (7, vol_txt), (8, oi_txt), (18, age_txt)):
+        for ci, txt in ((0, sym), (1, tag), (2, src_txt), (7, mcap_txt), (8, fdv_txt), (9, svol_txt), (10, fvol_txt), (11, oi_txt), (22, sup_txt), (23, age_txt)):
             w_lens[ci] = max(w_lens.get(ci, 0), len(str(txt)))
 
     _apply_adaptive_widths(ws1, w_headers, w_min_w, w_lens)
