@@ -316,7 +316,13 @@ def cmc_rows(payload,include_stocks=False):
         quote = next((q for q in quotes if q.get("name") == "USD"),None) if isinstance(quotes,list) else quotes.get("USD")
         volume = num((quote or {}).get("volume24h"))
         if not x.get("id") or not x.get("symbol") or volume is None: raise ValueError("CMC_ROW_SCHEMA_CHANGED")
-        result.append({"id":int(x["id"]),"symbol":x["symbol"].upper(),"name":x["name"],"volume24h_usd":volume})
+        q = quote or {}
+        mcap = num(q.get("marketCap")) or num(x.get("selfReportedMarketCap"))
+        fdv = num(q.get("fullyDilluttedMarketCap")) or num(q.get("fullyDilutedMarketCap")) or num(q.get("marketCapByTotalSupply"))
+        circ_s = num(x.get("circulatingSupply")) or num(x.get("selfReportedCirculatingSupply"))
+        max_s = num(x.get("maxSupply")) or num(x.get("totalSupply"))
+        result.append({"id":int(x["id"]),"symbol":x["symbol"].upper(),"name":x["name"],"volume24h_usd":volume,
+            "mcap":mcap,"fdv":fdv,"circ_supply":circ_s,"max_supply":max_s})
     return result
 
 
@@ -469,8 +475,12 @@ class Browser:
         data=payload.get("data")
         if not isinstance(data,list): raise ValueError("CMC_API_SCHEMA_CHANGED")
         converted={"data":{"cryptoCurrencyList":[{"id":row.get("id"),"symbol":row.get("symbol"),"name":row.get("name"),
-            "slug":row.get("slug",""),"tags":row.get("tags",[]),"quotes":[{"name":"USD",
-            "volume24h":row.get("quote",{}).get("USD",{}).get("volume_24h")}]} for row in data]}}
+            "slug":row.get("slug",""),"tags":row.get("tags",[]),
+            "circulatingSupply":row.get("circulating_supply"),"totalSupply":row.get("total_supply"),"maxSupply":row.get("max_supply"),
+            "quotes":[{"name":"USD",
+            "volume24h":row.get("quote",{}).get("USD",{}).get("volume_24h"),
+            "marketCap":row.get("quote",{}).get("USD",{}).get("market_cap"),
+            "fullyDilutedMarketCap":row.get("quote",{}).get("USD",{}).get("fully_diluted_market_cap")}]} for row in data]}}
         raw=cmc_rows(converted,include_stocks=True)
         if not volume_order_verified(raw): raise ValueError("CMC_API_VOLUME_SORT_NOT_VERIFIED")
         if len({r["id"] for r in raw})!=len(raw): raise ValueError("CMC_API_DUPLICATE_IDS")
@@ -576,3 +586,15 @@ def cg_header_indexes(headers):
         if len(matches)!=1: raise ValueError("CG_HEADER_SCHEMA_CHANGED_"+tf.upper())
         result.append(matches[0])
     return result
+
+
+def fear_and_greed():
+    try:
+        payload = public_json("https://api.alternative.me", "/fng/", limit=1)
+        row = (payload.get("data") or [{}])[0]
+        val = num(row.get("value"))
+        if val is not None:
+            return {"value": int(val), "label": str(row.get("value_classification") or "")}
+    except Exception:
+        pass
+    return None
