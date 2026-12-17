@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from domain import EXCHANGES, FRAMES, RULE_FRAMES, bar_boundary, day_start, slot_info, stamp, entry_pass, crosses, indicators, valid_symbol
 from reports import make_report
-from sources import Browser, markets
+from sources import Browser, markets, fear_and_greed
 from memory_guard import container_memory,release_memory
 from quality import coverage
 
@@ -202,10 +202,8 @@ def format_result_card(rec, all_records):
 
 
 def consolidate_market_stats(symbol, ref_price, exchanges):
-    total_vol = 0.0
-    vol_count = 0
-    total_oi = 0.0
-    oi_count = 0
+    spot_vol = fut_vol = total_oi = 0.0
+    spot_n = fut_n = oi_n = 0
     for ex_name in EXCHANGES:
         ex_obj = exchanges.get(ex_name)
         if not ex_obj:
@@ -220,14 +218,45 @@ def consolidate_market_stats(symbol, ref_price, exchanges):
                     continue
             t = r.get("turnover")
             if t is not None and t > 0:
-                total_vol += t
-                vol_count += 1
+                if mkt == "futures":
+                    fut_vol += t
+                    fut_n += 1
+                else:
+                    spot_vol += t
+                    spot_n += 1
             if mkt == "futures":
                 oi = r.get("oi_usd")
                 if oi is not None and oi > 0:
                     total_oi += oi
-                    oi_count += 1
-    return (total_vol if vol_count else None), (total_oi if oi_count else None)
+                    oi_n += 1
+    total_vol = (spot_vol + fut_vol) if (spot_n or fut_n) else None
+    return {
+        "total_vol": total_vol,
+        "spot_vol": spot_vol if spot_n else None,
+        "fut_vol": fut_vol if fut_n else None,
+        "oi_usd": total_oi if oi_n else None,
+    }
+
+
+def update_rolling_rates(record, now, spot_vol, fut_vol, oi_usd):
+    """Maintain compact hourly 24h history on watch record to compute real % change rates."""
+    hist = [h for h in (record.get("hist_24h") or []) if isinstance(h, list) and len(h) == 4 and now - h[0] <= 28 * 3600]
+    # Find baseline sample closest to 24h ago (fallback to oldest sample >= 20m ago for new coins)
+    candidates = [h for h in hist if now - h[0] >= 1200]
+    base = None
+    if candidates:
+        base = min(candidates, key=lambda h: abs((now - h[0]) - 86400))
+    def pct_chg(cur, old):
+        if cur is not None and old is not None and old > 0:
+            return cur / old - 1.0
+        return None
+    spot_chg = pct_chg(spot_vol, base[1]) if base else None
+    fut_chg = pct_chg(fut_vol, base[2]) if base else None
+    oi_chg = pct_chg(oi_usd, base[3]) if base else None
+    if not hist or (now - hist[-1][0] >= 3500):
+        hist.append([int(now), round(spot_vol, 2) if spot_vol else None, round(fut_vol, 2) if fut_vol else None, round(oi_usd, 2) if oi_usd else None])
+    record["hist_24h"] = hist[-26:]
+    return spot_chg, fut_chg, oi_chg
 
 
 class Engine:
@@ -403,6 +432,9 @@ class Engine:
                     break
             if btc_price is not None:
                 snapshot["sources"]["BTC regime"] = {"price": btc_price, "day_gain": btc_gain}
+            fng = fear_and_greed()
+            if fng:
+                snapshot["sources"]["Fear & Greed"] = fng
             release_memory()
             try:
                 if os.getenv("COINGLASS_ENABLED","false").lower()!="true":
@@ -556,14 +588,28 @@ class Engine:
                 fut_p = row.get("price") if row.get("market") == "futures" else next((exchanges[e].catalog["futures"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["futures"].get(symbol, {}).get("price")), None)
                 spot_p = exchanges[name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
                 prem_pct = (fut_p / spot_p - 1) if (fut_p and spot_p and spot_p > 0) else None
-                cum_vol, cum_oi = consolidate_market_stats(symbol, price, exchanges)
-                oi_usd = cum_oi if cum_oi is not None else row.get("oi_usd")
-                prev_oi = record.get("last_oi") if record.get("oi_mode") == "cum6_full" else None
-                oi_chg = (oi_usd / prev_oi - 1) if (oi_usd and prev_oi and prev_oi > 0) else None
+                stats = consolidate_market_stats(symbol, price, exchanges)
+                cum_vol, spot_vol, fut_vol = stats["total_vol"], stats["spot_vol"], stats["fut_vol"]
+                oi_usd = stats["oi_usd"] if stats["oi_usd"] is not None else row.get("oi_usd")
+                spot_vol_chg, fut_vol_chg, oi_chg = update_rolling_rates(record, start, spot_vol, fut_vol, oi_usd)
+                if oi_chg is None:
+                    prev_oi = record.get("last_oi") if record.get("oi_mode") == "cum6_full" else None
+                    oi_chg = (oi_usd / prev_oi - 1) if (oi_usd and prev_oi and prev_oi > 0) else None
                 if oi_usd:
                     record["last_oi"] = oi_usd
                     record["oi_mode"] = "cum6_full"
-                coin = {**record, "exchange": name, "market": use_market, "instrument": use_inst, "price": price, "day_gain": row.get("day_gain"), "turnover": cum_vol if cum_vol is not None else row.get("turnover"),
+                u_row = eligible.get(symbol)
+                if u_row and any(u_row.get(k) is not None for k in ("mcap", "fdv", "circ_supply", "max_supply")):
+                    record["cmc_meta"] = {k: u_row.get(k) for k in ("mcap", "fdv", "circ_supply", "max_supply")}
+                cm = record.get("cmc_meta") or {}
+                mcap, fdv = cm.get("mcap"), cm.get("fdv")
+                oi_mcap = (oi_usd / mcap) if (oi_usd and mcap and mcap > 0) else None
+                coin = {**{k: v for k, v in record.items() if k != "hist_24h"},
+                    "exchange": name, "market": use_market, "instrument": use_inst, "price": price, "day_gain": row.get("day_gain"),
+                    "turnover": cum_vol if cum_vol is not None else row.get("turnover"),
+                    "spot_vol": spot_vol, "spot_vol_chg": spot_vol_chg, "fut_vol": fut_vol, "fut_vol_chg": fut_vol_chg,
+                    "mcap": mcap, "fdv": fdv, "oi_mcap": oi_mcap,
+                    "circ_supply": cm.get("circ_supply"), "max_supply": cm.get("max_supply"),
                     "funding_rate": row.get("funding_rate"), "oi_usd": oi_usd, "oi_chg": oi_chg, "prem_pct": prem_pct,
                     "metrics": metric, "coinglass": cg.get(symbol, {}),
                     "since_entry": price / record["entry_price"] - 1 if price else None, "from_peak": price / record["peak"] - 1 if price else None,
@@ -575,9 +621,9 @@ class Engine:
             for symbol in sorted(set(watch) | set(ranks)):
                 for exchange_name in EXCHANGES:
                     detail = dict(selected[(symbol, exchange_name)])
-                    cum_vol_d, cum_oi_d = consolidate_market_stats(symbol, detail.get("price"), exchanges)
-                    if cum_vol_d is not None: detail["turnover"] = cum_vol_d
-                    if cum_oi_d is not None: detail["oi_usd"] = cum_oi_d
+                    st_d = consolidate_market_stats(symbol, detail.get("price"), exchanges)
+                    if st_d["total_vol"] is not None: detail["turnover"] = st_d["total_vol"]
+                    if st_d["oi_usd"] is not None: detail["oi_usd"] = st_d["oi_usd"]
                     detail["coinglass"] = cg.get(symbol, {})
                     if detail.get("market") == "futures" and detail.get("price"):
                         sp = exchanges[exchange_name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
