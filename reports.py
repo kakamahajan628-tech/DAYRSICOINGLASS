@@ -457,16 +457,16 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     peak_heat_n = sum(1 for x in enriched if x[4] in ("PEAK HEAT", "LOCAL HEAT"))
 
     w_headers = [
-        "Coin", "Setup", "Source", "Price", "Peak", "Day %", "Peak %",
-        "MCap", "FDV", "Spot Vol", "Fut Vol", "OI", "OI/MCap",
-        "Fund %", "Prem %", "Vol x",
-        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "MFI 1W", "Supply", "Top10 %", "Age",
+        "Coin", "Setup", "Price", "Peak", "Day %", "Peak %",
+        "Vol x", "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "MFI 1W",
+        "OI", "MCap", "FDV", "Spot Vol", "Fut Vol", "OI/MCap", "Supply",
+        "Fund %", "Prem %", "Top10 %", "Source", "Age",
     ]
     w_min_w = [
-        9.5, 13, 12, 10, 10, 7.5, 7.5,
-        8.5, 8.5, 14, 14, 14, 8.5,
-        8.5, 8, 6.5,
-        8.5, 8.5, 7.5, 7.5, 7.5, 7.5, 11, 9.5, 5.5,
+        9.5, 13, 10, 10, 7.5, 7.5,
+        6.5, 8.5, 8.5, 7.5, 7.5, 7.5, 7.5,
+        14, 8.5, 8.5, 14, 14, 8.5, 11,
+        8.5, 8, 9.5, 12, 5.5,
     ]
     w_lens = {}
     ws1 = wb.add_worksheet("Watchlist")
@@ -506,57 +506,58 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
 
         ws1.write(r, 0, sym, f_coin[z])
         ws1.write(r, 1, tag, setup_fmt(tag))
-        ws1.write(r, 2, src_txt, f_src[z])
-        write_price(ws1, r, 3, c.get("price"), z)
-        write_price(ws1, r, 4, c.get("peak"), z)
+        write_price(ws1, r, 2, c.get("price"), z)
+        write_price(ws1, r, 3, c.get("peak"), z)
 
         if c.get("day_gain") is not None:
-            ws1.write_number(r, 5, float(c["day_gain"]), pct_fmt(c["day_gain"], z))
+            ws1.write_number(r, 4, float(c["day_gain"]), pct_fmt(c["day_gain"], z))
+        else:
+            ws1.write(r, 4, "-", f_txt_ctr[z])
+
+        if c.get("from_peak") is not None:
+            ws1.write_number(r, 5, float(c["from_peak"]), pct_fmt(c["from_peak"], z))
         else:
             ws1.write(r, 5, "-", f_txt_ctr[z])
 
-        if c.get("from_peak") is not None:
-            ws1.write_number(r, 6, float(c["from_peak"]), pct_fmt(c["from_peak"], z))
+        if vol_x is not None:
+            ws1.write(r, 6, f"{float(vol_x):.1f}x", volx_fmt(float(vol_x), z))
         else:
             ws1.write(r, 6, "-", f_txt_ctr[z])
 
-        ws1.write(r, 7, mcap_txt, f_vol[z])
-        ws1.write(r, 8, fdv_txt, f_vol[z])
-        ws1.write(r, 9, svol_txt, rate_fmt(spot_chg, z))
-        ws1.write(r, 10, fvol_txt, rate_fmt(fut_chg, z))
-        ws1.write(r, 11, oi_txt, rate_fmt(oi_chg, z))
-
-        if oi_mcap is not None:
-            ws1.write_number(r, 12, float(oi_mcap), oi_mcap_fmt(float(oi_mcap), z))
-        else:
-            ws1.write(r, 12, "-", f_txt_ctr[z])
-
-        if fund is not None:
-            ws1.write_number(r, 13, float(fund), fund_fmt(fund, z))
-        else:
-            ws1.write(r, 13, "-", f_txt_ctr[z])
-
-        if prem is not None:
-            ws1.write_number(r, 14, float(prem), prem_fmt(prem, z))
-        else:
-            ws1.write(r, 14, "-", f_txt_ctr[z])
-
-        if vol_x is not None:
-            ws1.write(r, 15, f"{float(vol_x):.1f}x", volx_fmt(float(vol_x), z))
-        else:
-            ws1.write(r, 15, "-", f_txt_ctr[z])
-
         s1h, v1h = _rsi_arrow_str(m.get("1h"))
         s4h, v4h = _rsi_arrow_str(m.get("4h"))
-        ws1.write(r, 16, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
-        ws1.write(r, 17, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
+        ws1.write(r, 7, s1h if s1h is not None else "-", arrow_heat_fmt(v1h, z))
+        ws1.write(r, 8, s4h if s4h is not None else "-", arrow_heat_fmt(v4h, z))
 
-        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 18):
+        for ci, (tf, key) in enumerate((("1d", "rsi"), ("1w", "rsi"), ("1d", "mfi"), ("1w", "mfi")), 9):
             v = (m.get(tf) or {}).get(key)
             if v is not None:
                 ws1.write_number(r, ci, float(v), heat_fmt(v, z))
             else:
                 ws1.write(r, ci, "-", f_txt_ctr[z])
+
+        ws1.write(r, 13, oi_txt, rate_fmt(oi_chg, z))
+        ws1.write(r, 14, mcap_txt, f_vol[z])
+        ws1.write(r, 15, fdv_txt, f_vol[z])
+        ws1.write(r, 16, svol_txt, rate_fmt(spot_chg, z))
+        ws1.write(r, 17, fvol_txt, rate_fmt(fut_chg, z))
+
+        if oi_mcap is not None:
+            ws1.write_number(r, 18, float(oi_mcap), oi_mcap_fmt(float(oi_mcap), z))
+        else:
+            ws1.write(r, 18, "-", f_txt_ctr[z])
+
+        ws1.write(r, 19, sup_txt, f_src[z])
+
+        if fund is not None:
+            ws1.write_number(r, 20, float(fund), fund_fmt(fund, z))
+        else:
+            ws1.write(r, 20, "-", f_txt_ctr[z])
+
+        if prem is not None:
+            ws1.write_number(r, 21, float(prem), prem_fmt(prem, z))
+        else:
+            ws1.write(r, 21, "-", f_txt_ctr[z])
 
         t10_val = c.get("top10_pct")
         if t10_val is None:
@@ -564,11 +565,11 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         t10_txt, t10_kind = _fmt_top10(t10_val)
         t10_fmt = f_txt_red if t10_kind == "crit" else (f_txt_amb if t10_kind == "warn" else (f_txt_grn if t10_kind == "safe" else f_txt_ctr[z]))
 
-        ws1.write(r, 22, sup_txt, f_src[z])
-        ws1.write(r, 23, t10_txt, t10_fmt)
+        ws1.write(r, 22, t10_txt, t10_fmt)
+        ws1.write(r, 23, src_txt, f_src[z])
         ws1.write(r, 24, age_txt, f_src[z])
 
-        for ci, txt in ((0, sym), (1, tag), (2, src_txt), (7, mcap_txt), (8, fdv_txt), (9, svol_txt), (10, fvol_txt), (11, oi_txt), (22, sup_txt), (23, t10_txt), (24, age_txt)):
+        for ci, txt in ((0, sym), (1, tag), (13, oi_txt), (14, mcap_txt), (15, fdv_txt), (16, svol_txt), (17, fvol_txt), (19, sup_txt), (22, t10_txt), (23, src_txt), (24, age_txt)):
             w_lens[ci] = max(w_lens.get(ci, 0), len(str(txt)))
 
     _apply_adaptive_widths(ws1, w_headers, w_min_w, w_lens)
