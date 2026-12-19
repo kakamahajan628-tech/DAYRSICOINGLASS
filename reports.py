@@ -97,6 +97,19 @@ def _fmt_supply(circ, max_s):
     return c_s or m_s or "-"
 
 
+def _fmt_top10(val):
+    if val is None:
+        return "-", None
+    pct = float(val) * 100.0
+    if pct >= 70.0:
+        return f"⚠ {pct:.0f}%", "crit"
+    if pct >= 50.0:
+        return f"{pct:.0f}%", "warn"
+    if pct < 30.0:
+        return f"{pct:.0f}%", "safe"
+    return f"{pct:.0f}%", "neu"
+
+
 def _fmt_age(entered_at, now_epoch):
     if not entered_at or not now_epoch:
         return "-"
@@ -447,13 +460,13 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         "Coin", "Setup", "Source", "Price", "Peak", "Day %", "Peak %",
         "MCap", "FDV", "Spot Vol", "Fut Vol", "OI", "OI/MCap",
         "Fund %", "Prem %", "Vol x",
-        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "MFI 1W", "Supply", "Age",
+        "RSI 1H", "RSI 4H", "RSI 1D", "RSI 1W", "MFI 1D", "MFI 1W", "Supply", "Top10 %", "Age",
     ]
     w_min_w = [
         9.5, 13, 12, 10, 10, 7.5, 7.5,
         8.5, 8.5, 14, 14, 14, 8.5,
         8.5, 8, 6.5,
-        8.5, 8.5, 7.5, 7.5, 7.5, 7.5, 11, 5.5,
+        8.5, 8.5, 7.5, 7.5, 7.5, 7.5, 11, 9.5, 5.5,
     ]
     w_lens = {}
     ws1 = wb.add_worksheet("Watchlist")
@@ -464,6 +477,7 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         w_headers,
     )
 
+    oc_coins_wl = ((snapshot.get("onchain") or {}).get("coins") or {})
     for idx, (_, _, _, _, tag, c) in enumerate(enriched):
         r = 4 + idx
         z = idx % 2
@@ -544,10 +558,17 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
             else:
                 ws1.write(r, ci, "-", f_txt_ctr[z])
 
-        ws1.write(r, 22, sup_txt, f_src[z])
-        ws1.write(r, 23, age_txt, f_src[z])
+        t10_val = c.get("top10_pct")
+        if t10_val is None:
+            t10_val = (oc_coins_wl.get(sym) or {}).get("top10_pct")
+        t10_txt, t10_kind = _fmt_top10(t10_val)
+        t10_fmt = f_txt_red if t10_kind == "crit" else (f_txt_amb if t10_kind == "warn" else (f_txt_grn if t10_kind == "safe" else f_txt_ctr[z]))
 
-        for ci, txt in ((0, sym), (1, tag), (2, src_txt), (7, mcap_txt), (8, fdv_txt), (9, svol_txt), (10, fvol_txt), (11, oi_txt), (22, sup_txt), (23, age_txt)):
+        ws1.write(r, 22, sup_txt, f_src[z])
+        ws1.write(r, 23, t10_txt, t10_fmt)
+        ws1.write(r, 24, age_txt, f_src[z])
+
+        for ci, txt in ((0, sym), (1, tag), (2, src_txt), (7, mcap_txt), (8, fdv_txt), (9, svol_txt), (10, fvol_txt), (11, oi_txt), (22, sup_txt), (23, t10_txt), (24, age_txt)):
             w_lens[ci] = max(w_lens.get(ci, 0), len(str(txt)))
 
     _apply_adaptive_widths(ws1, w_headers, w_min_w, w_lens)
