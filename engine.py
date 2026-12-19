@@ -745,12 +745,13 @@ class Engine:
             # Optional free on-chain enrichment (DeFiLlama + DexScreener + Mempool.space), 2h cache, fail-soft.
             if os.getenv("ONCHAIN_ENABLED", "true").lower() == "true":
                 try:
-                    oc_ttl = int(os.getenv("ONCHAIN_CACHE_SECONDS", "7200"))
+                    oc_ttl = int(os.getenv("ONCHAIN_CACHE_SECONDS", "10800"))
                     oc_data = self._onchain_cache or self.store.get("meta", "onchain_cache")
                     watch_prices = {c["symbol"]: _consensus_price(c["symbol"], exchanges, c.get("price")) for c in snapshot["coins"] if c.get("symbol")}
                     cached_coins = (oc_data or {}).get("coins") or {}
                     missing_n = sum(1 for s in watch_prices if s not in cached_coins)
-                    stale = (not oc_data) or (start - float(oc_data.get("epoch") or 0) >= oc_ttl) or (missing_n > 5)
+                    needs_holders = bool(cached_coins) and not any("top10_pct" in v for v in cached_coins.values())
+                    stale = (not oc_data) or (start - float(oc_data.get("epoch") or 0) >= oc_ttl) or (missing_n > 5) or needs_holders
                     if stale and time.monotonic() < self.deadline - 15:
                         fresh_oc = fetch_onchain_bundle(list(watch_prices), watch_prices, _deadline=self.deadline - 10)
                         if fresh_oc and (fresh_oc.get("macro") or fresh_oc.get("coins")):
@@ -759,6 +760,11 @@ class Engine:
                             self.store.put("meta", "onchain_cache", oc_data)
                     if oc_data:
                         snapshot["onchain"] = oc_data
+                        oc_map = oc_data.get("coins") or {}
+                        for c in snapshot["coins"]:
+                            t10 = (oc_map.get(c.get("symbol", "")) or {}).get("top10_pct")
+                            if t10 is not None:
+                                c["top10_pct"] = t10
                 except Exception:
                     pass
             snapshot["scan_finished_at"]=snapshot["captured_at"]=stamp()
