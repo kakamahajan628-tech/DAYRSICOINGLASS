@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from domain import EXCHANGES, FRAMES, RULE_FRAMES, bar_boundary, day_start, slot_info, stamp, entry_pass, crosses, indicators, valid_symbol
 from reports import make_report
-from sources import Browser, markets, fear_and_greed
+from sources import Browser, markets, fear_and_greed, fetch_onchain_bundle
 from memory_guard import container_memory,release_memory
 from quality import coverage
 
@@ -201,6 +201,36 @@ def format_result_card(rec, all_records):
     return "\n".join(lines)
 
 
+def _consensus_price(symbol, exchanges, fallback=None):
+    """Median price across all 6 exchanges (futures + spot) to reject single-exchange outliers."""
+    prices = []
+    for ex_name in EXCHANGES:
+        ex_obj = exchanges.get(ex_name)
+        if not ex_obj:
+            continue
+        for mkt in ("futures", "spot"):
+            r = ex_obj.catalog.get(mkt, {}).get(symbol)
+            if r and r.get("status") == "OK":
+                pr = r.get("price")
+                if pr is not None and pr > 0:
+                    prices.append(float(pr))
+    if len(prices) >= 3:
+        prices.sort()
+        return prices[len(prices) // 2]
+    return fallback
+
+
+def _guarded_prem_pct(fut_p, spot_prices):
+    """Compute Perp-vs-Spot premium only when prices are within +-20% (prevents symbol-mismatch spikes)."""
+    if not fut_p or fut_p <= 0:
+        return None
+    valid = [float(sp) for sp in spot_prices if sp is not None and float(sp) > 0 and abs(float(fut_p) - float(sp)) / float(sp) <= 0.20]
+    if not valid:
+        return None
+    best_sp = min(valid, key=lambda sp: abs(float(fut_p) - sp))
+    return float(fut_p) / best_sp - 1.0
+
+
 def consolidate_market_stats(symbol, ref_price, exchanges):
     spot_vol = fut_vol = total_oi = 0.0
     spot_n = fut_n = oi_n = 0
@@ -273,6 +303,7 @@ class Engine:
         self.call_lock=threading.Lock()
         self._baseline_cache = {}
         self._universe_cache = None
+        self._onchain_cache = None
 
     def status(self):
         latest = self.store.get("meta","latest")
@@ -553,13 +584,21 @@ class Engine:
                 use_market, use_inst = record["market"], record["instrument"]
                 row = dict(exchanges[name].select(symbol, (use_market, use_inst)))
                 metric, errors = computed.get((symbol, name, use_market, use_inst), ({}, ["RULE_SOURCE_UNAVAILABLE"]))
-                # Auto venue-fallback when pinned exchange is temporarily down/418/geo-blocked (0 extra API calls).
-                if row.get("price") is None or not all(tf in metric for tf in RULE_FRAMES):
-                    for fb_name in ("Bybit", "OKX", "Gate", "Bitget", "KuCoin", "Binance"):
+                cons_price = _consensus_price(symbol, exchanges, row.get("price"))
+                price_outlier = (
+                    row.get("price") is not None and cons_price is not None and cons_price > 0
+                    and abs(float(row["price"]) - float(cons_price)) / float(cons_price) > 0.25
+                )
+                # Auto venue-fallback when pinned exchange is down/geo-blocked OR has a >25% outlier price (0 extra API calls).
+                if row.get("price") is None or price_outlier or not all(tf in metric for tf in RULE_FRAMES):
+                    for fb_name in ("Binance", "Bybit", "OKX", "Gate", "Bitget", "KuCoin"):
                         if fb_name == name or fb_name not in exchanges:
                             continue
                         fb_row = selected.get((symbol, fb_name)) or dict(exchanges[fb_name].select(symbol))
-                        if not fb_row.get("price"):
+                        fb_p = fb_row.get("price")
+                        if not fb_p:
+                            continue
+                        if cons_price and cons_price > 0 and abs(float(fb_p) - float(cons_price)) / float(cons_price) > 0.25:
                             continue
                         fb_m, fb_e = computed.get((symbol, fb_name, fb_row["market"], fb_row["symbol"]), ({}, ["RULE_SOURCE_UNAVAILABLE"]))
                         if all(tf in fb_m for tf in RULE_FRAMES):
@@ -585,10 +624,13 @@ class Engine:
                 if stale_below:
                     priority = (priority if below else "BELOW 70") + " (last valid: " + ",".join(stale_below) + ")"
                 if breaks: priority = "NEW " + priority
+                ref_p = cons_price or price
                 fut_p = row.get("price") if row.get("market") == "futures" else next((exchanges[e].catalog["futures"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["futures"].get(symbol, {}).get("price")), None)
-                spot_p = exchanges[name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
-                prem_pct = (fut_p / spot_p - 1) if (fut_p and spot_p and spot_p > 0) else None
-                stats = consolidate_market_stats(symbol, price, exchanges)
+                spot_candidates = [exchanges[name].catalog["spot"].get(symbol, {}).get("price")] + [
+                    exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if e != name
+                ]
+                prem_pct = _guarded_prem_pct(fut_p, spot_candidates)
+                stats = consolidate_market_stats(symbol, ref_p, exchanges)
                 cum_vol, spot_vol, fut_vol = stats["total_vol"], stats["spot_vol"], stats["fut_vol"]
                 oi_usd = stats["oi_usd"] if stats["oi_usd"] is not None else row.get("oi_usd")
                 spot_vol_chg, fut_vol_chg, oi_chg = update_rolling_rates(record, start, spot_vol, fut_vol, oi_usd)
@@ -602,7 +644,9 @@ class Engine:
                 if u_row and any(u_row.get(k) is not None for k in ("mcap", "fdv", "circ_supply", "max_supply")):
                     record["cmc_meta"] = {k: u_row.get(k) for k in ("mcap", "fdv", "circ_supply", "max_supply")}
                 cm = record.get("cmc_meta") or {}
-                mcap, fdv = cm.get("mcap"), cm.get("fdv")
+                circ_s, max_s = cm.get("circ_supply"), cm.get("max_supply")
+                mcap = (circ_s * ref_p) if (circ_s and circ_s > 0 and ref_p and ref_p > 0) else cm.get("mcap")
+                fdv = (max_s * ref_p) if (max_s and max_s > 0 and ref_p and ref_p > 0) else cm.get("fdv")
                 oi_mcap = (oi_usd / mcap) if (oi_usd and mcap and mcap > 0) else None
                 coin = {**{k: v for k, v in record.items() if k != "hist_24h"},
                     "exchange": name, "market": use_market, "instrument": use_inst, "price": price, "day_gain": row.get("day_gain"),
@@ -621,13 +665,17 @@ class Engine:
             for symbol in sorted(set(watch) | set(ranks)):
                 for exchange_name in EXCHANGES:
                     detail = dict(selected[(symbol, exchange_name)])
-                    st_d = consolidate_market_stats(symbol, detail.get("price"), exchanges)
+                    cons_d = _consensus_price(symbol, exchanges, detail.get("price"))
+                    st_d = consolidate_market_stats(symbol, cons_d, exchanges)
                     if st_d["total_vol"] is not None: detail["turnover"] = st_d["total_vol"]
                     if st_d["oi_usd"] is not None: detail["oi_usd"] = st_d["oi_usd"]
                     detail["coinglass"] = cg.get(symbol, {})
                     if detail.get("market") == "futures" and detail.get("price"):
-                        sp = exchanges[exchange_name].catalog["spot"].get(symbol, {}).get("price") or next((exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if exchanges[e].catalog["spot"].get(symbol, {}).get("price")), None)
-                        if sp and sp > 0: detail["prem_pct"] = detail["price"] / sp - 1
+                        sp_cands = [exchanges[exchange_name].catalog["spot"].get(symbol, {}).get("price")] + [
+                            exchanges[e].catalog["spot"].get(symbol, {}).get("price") for e in EXCHANGES if e != exchange_name
+                        ]
+                        gp = _guarded_prem_pct(detail["price"], sp_cands)
+                        if gp is not None: detail["prem_pct"] = gp
                     if detail.get("price") and (symbol in watch or exchange_name in ranks.get(symbol, [])):
                         values, detail_errors = computed.get((symbol, exchange_name, detail["market"], detail["symbol"]), (None, None))
                         if values is None: values, detail_errors = {}, ["NOT_REQUESTED"]
@@ -694,6 +742,25 @@ class Engine:
             snapshot["sources"]["Rule calculation"] = "RSI Wilder14 / MFI14 on completed UTC exchange candles (1H/4H/1D + 1W weekly, request limit 200; min warm-up 50/50/30/16). No Coinglass values used for admission."
             snapshot["sources"]["Scan timing"] = {"lag_seconds":round(start-info["scheduled"]),"duration_seconds":round(time.time()-start),"candle_requests":self.calls}
             snapshot["sources"]["Weekly gainers definition"] = "Rolling 7-day extreme-to-weakening tracker (tracks 1W RSI, peak 1D RSI, extreme >=70 hits, and <70 weakening transitions without dropping coins on minor host gaps)"
+            # Optional free on-chain enrichment (DeFiLlama + DexScreener + Mempool.space), 2h cache, fail-soft.
+            if os.getenv("ONCHAIN_ENABLED", "true").lower() == "true":
+                try:
+                    oc_ttl = int(os.getenv("ONCHAIN_CACHE_SECONDS", "7200"))
+                    oc_data = self._onchain_cache or self.store.get("meta", "onchain_cache")
+                    watch_prices = {c["symbol"]: _consensus_price(c["symbol"], exchanges, c.get("price")) for c in snapshot["coins"] if c.get("symbol")}
+                    cached_coins = (oc_data or {}).get("coins") or {}
+                    missing_n = sum(1 for s in watch_prices if s not in cached_coins)
+                    stale = (not oc_data) or (start - float(oc_data.get("epoch") or 0) >= oc_ttl) or (missing_n > 5)
+                    if stale and time.monotonic() < self.deadline - 15:
+                        fresh_oc = fetch_onchain_bundle(list(watch_prices), watch_prices, _deadline=self.deadline - 10)
+                        if fresh_oc and (fresh_oc.get("macro") or fresh_oc.get("coins")):
+                            oc_data = fresh_oc
+                            self._onchain_cache = oc_data
+                            self.store.put("meta", "onchain_cache", oc_data)
+                    if oc_data:
+                        snapshot["onchain"] = oc_data
+                except Exception:
+                    pass
             snapshot["scan_finished_at"]=snapshot["captured_at"]=stamp()
             snapshot["sources"]["Capture timing"]="Ticker source times are per row; scan start and finish are separate. This is not a simultaneous market snapshot."
             self.save_snapshot(key,snapshot)
