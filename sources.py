@@ -715,6 +715,80 @@ def fetch_defillama_protocols(_deadline=None):
     return by_sym
 
 
+
+_EVM_CHAIN_IDS = {
+    "ethereum": "1", "bsc": "56", "polygon": "137", "arbitrum": "42161",
+    "optimism": "10", "avalanche": "43114", "base": "8453", "fantom": "250",
+    "linea": "59144", "scroll": "534352", "blast": "81457", "mantle": "5000",
+    "sonic": "146", "berachain": "80094", "cronos": "25",
+}
+
+
+def _free_json(url, post_body=None, _deadline=None, _max_bytes=512*1024):
+    """Lightweight GET/POST JSON helper for GoPlus & Solana RPC (accepts code=1)."""
+    remaining = (_deadline - time.monotonic()) if _deadline else 10
+    if remaining <= 0:
+        return None
+    data = json.dumps(post_body).encode("utf-8") if post_body is not None else None
+    headers = {"User-Agent": "CryptoWatchlist/1.0 public market data", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=data, headers=headers)
+    with urlopen(req, timeout=min(6, remaining)) as resp:
+        raw = resp.read(_max_bytes + 1)
+        if len(raw) > _max_bytes:
+            return None
+        return json.loads(raw)
+
+
+def fetch_top10_holders_pct(chain_id, token_address, _deadline=None):
+    """Return top-10 on-chain holder concentration (0.0..1.0) via free GoPlus API / Solana RPC."""
+    if not chain_id or not token_address:
+        return None
+    ch = str(chain_id).lower().strip()
+    addr = str(token_address).strip()
+    # 1. GoPlus EVM / Solana / Sui
+    try:
+        if ch in _EVM_CHAIN_IDS:
+            url = f"https://api.gopluslabs.io/api/v1/token_security/{_EVM_CHAIN_IDS[ch]}?contract_addresses={addr}"
+            payload = _free_json(url, _deadline=_deadline)
+            res = (payload or {}).get("result") or {}
+            info = res.get(addr.lower()) or next(iter(res.values()), None) if isinstance(res, dict) else None
+            holders = (info or {}).get("holders") if isinstance(info, dict) else None
+            if isinstance(holders, list) and holders:
+                pcts = [num(h.get("percent")) for h in holders[:10] if num(h.get("percent")) is not None]
+                if pcts:
+                    return min(1.0, max(0.0, sum(pcts)))
+        elif ch == "solana":
+            url = f"https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses={addr}"
+            payload = _free_json(url, _deadline=_deadline)
+            res = (payload or {}).get("result") or {}
+            info = res.get(addr) or next(iter(res.values()), None) if isinstance(res, dict) else None
+            holders = (info or {}).get("holders") if isinstance(info, dict) else None
+            if isinstance(holders, list) and holders:
+                pcts = [num(h.get("percent")) for h in holders[:10] if num(h.get("percent")) is not None]
+                if pcts:
+                    return min(1.0, max(0.0, sum(pcts)))
+    except Exception:
+        pass
+    # 2. Fallback for Solana via public mainnet RPC
+    if ch == "solana":
+        try:
+            rpc = "https://api.mainnet-beta.solana.com"
+            sup_res = _free_json(rpc, {"jsonrpc": "2.0", "id": 1, "method": "getTokenSupply", "params": [addr]}, _deadline=_deadline)
+            total_s = num((((sup_res or {}).get("result") or {}).get("value") or {}).get("uiAmount"))
+            if total_s and total_s > 0:
+                acc_res = _free_json(rpc, {"jsonrpc": "2.0", "id": 2, "method": "getTokenLargestAccounts", "params": [addr]}, _deadline=_deadline)
+                accs = (((acc_res or {}).get("result") or {}).get("value")) or []
+                if isinstance(accs, list) and accs:
+                    top10 = sum(num(a.get("uiAmount")) or 0.0 for a in accs[:10])
+                    if top10 > 0:
+                        return min(1.0, max(0.0, top10 / total_s))
+        except Exception:
+            pass
+    return None
+
+
 def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
     """Fetch price-verified on-chain DEX liquidity, 24h volume & buy/sell txns for one coin."""
     try:
@@ -728,7 +802,7 @@ def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
         total_liq = total_vol = 0.0
         buys = sells = 0
         top_liq = 0.0
-        top_chain = top_dex = None
+        top_chain = top_dex = top_chain_raw = token_address = None
         matched = 0
         for p in pairs:
             base_sym = str((p.get("baseToken") or {}).get("symbol") or "").strip().upper()
@@ -755,6 +829,8 @@ def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
             if liq > top_liq:
                 top_liq = liq
                 ch_raw = str(p.get("chainId") or "").lower()
+                top_chain_raw = ch_raw or None
+                token_address = str((p.get("baseToken") or {}).get("address") or "").strip() or None
                 top_chain = _CHAIN_LABELS.get(ch_raw, ch_raw.title() if ch_raw else None)
                 dex_raw = str(p.get("dexId") or "").replace("-", " ").replace("_", " ").strip()
                 top_dex = dex_raw.title() if dex_raw else None
@@ -768,6 +844,8 @@ def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
             "sells_24h": sells,
             "buy_pct": (buys / tot_tx) if tot_tx > 0 else None,
             "top_chain": top_chain,
+            "top_chain_raw": top_chain_raw,
+            "token_address": token_address,
             "top_dex": top_dex,
             "pair_count": matched,
         }
@@ -778,7 +856,7 @@ def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
 def fetch_onchain_bundle(symbols, prices_map=None, _deadline=None):
     """Fetch bounded, fail-soft on-chain snapshot (macro + DeFiLlama TVL/Fees + DexScreener pools)."""
     prices_map = prices_map or {}
-    sub_deadline = min(_deadline, time.monotonic() + 30) if _deadline else (time.monotonic() + 30)
+    sub_deadline = min(_deadline, time.monotonic() + 45) if _deadline else (time.monotonic() + 45)
     macro = fetch_onchain_macro(_deadline=sub_deadline)
     protos = fetch_defillama_protocols(_deadline=sub_deadline)
     target_syms = sorted({str(s).upper() for s in (symbols or []) if s})[:60]
@@ -788,6 +866,10 @@ def fetch_onchain_bundle(symbols, prices_map=None, _deadline=None):
         if time.monotonic() >= sub_deadline:
             return sym, None
         res = fetch_dexscreener_coin(sym, prices_map.get(sym), _deadline=sub_deadline)
+        if res and res.get("top_chain_raw") and res.get("token_address") and time.monotonic() < sub_deadline:
+            t10 = fetch_top10_holders_pct(res["top_chain_raw"], res["token_address"], _deadline=sub_deadline)
+            if t10 is not None:
+                res["top10_pct"] = t10
         time.sleep(0.12)
         return sym, res
 
@@ -810,6 +892,7 @@ def fetch_onchain_bundle(symbols, prices_map=None, _deadline=None):
                 "buys_24h": d.get("buys_24h"),
                 "sells_24h": d.get("sells_24h"),
                 "buy_pct": d.get("buy_pct"),
+                "top10_pct": d.get("top10_pct"),
                 "tvl": pr.get("tvl"),
                 "tvl_7d_chg": pr.get("tvl_7d_chg"),
                 "fees_24h": pr.get("fees_24h"),
