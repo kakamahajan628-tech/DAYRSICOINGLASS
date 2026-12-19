@@ -126,6 +126,65 @@ def _fmt_btc_banner(sources):
     return f"   |   BTC: ${p:,.0f} ({g:+.1%} {tag}){fng_str}"
 
 
+
+def _fmt_count_compact(val):
+    if val is None:
+        return "-"
+    v = int(val)
+    if v >= 1_000_000:
+        return f"{v/1_000_000:.1f}M"
+    if v >= 1_000:
+        return f"{v/1_000:.1f}K"
+    return str(v)
+
+
+def _fmt_onchain_banner(onchain):
+    macro = (onchain or {}).get("macro") or {}
+    parts = []
+    sm = macro.get("stable_mcap")
+    sc = macro.get("stable_7d_chg")
+    if sm:
+        s_txt = f"Stablecoins: {_fmt_usd_compact(sm)}"
+        if sc is not None:
+            s_txt += f" ({sc:+.1%} 7d)"
+        parts.append(s_txt)
+    dv = macro.get("dex_vol_24h")
+    dc = macro.get("dex_vol_1d_chg")
+    if dv:
+        d_txt = f"Global DEX 24h: {_fmt_usd_compact(dv)}"
+        if dc is not None:
+            d_txt += f" ({dc:+.1%})"
+        parts.append(d_txt)
+    fee = macro.get("btc_fee_sat")
+    if fee is not None:
+        parts.append(f"BTC Fee: {fee} sat/vB")
+    return ("   |   " + "   |   ".join(parts)) if parts else ""
+
+
+def _onchain_signal(oc, oi_usd):
+    if not oc:
+        return "CEX ONLY", "cool"
+    liq = oc.get("dex_liq")
+    dvol = oc.get("dex_vol_24h") or 0
+    bp = oc.get("buy_pct")
+    tvl7 = oc.get("tvl_7d_chg")
+    if liq is not None and oi_usd and oi_usd >= 5_000_000 and (liq / oi_usd) < 0.03:
+        return "THIN LIQ", "red"
+    if bp is not None and dvol >= 100_000:
+        if bp <= 0.45:
+            return "ON-CHAIN SELL", "red"
+        if bp >= 0.58:
+            return "ON-CHAIN BUY", "grn"
+    if tvl7 is not None:
+        if tvl7 <= -0.05:
+            return "TVL DRAIN", "red"
+        if tvl7 >= 0.05:
+            return "TVL GROWING", "grn"
+    if liq is None and oc.get("tvl") is None:
+        return "CEX ONLY", "cool"
+    return "NEUTRAL", "neu"
+
+
 def _setup_tag(metrics):
     r1h = (metrics.get("1h") or {}).get("rsi")
     r4h = (metrics.get("4h") or {}).get("rsi")
@@ -229,6 +288,10 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     f_oi_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", font_size=9.5)
     f_oi_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="right", font_size=9.5)
 
+    f_ratio_neu = pair({"align": "right", "num_format": "0.0%"})
+    f_ratio_grn = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="right", num_format="0.0%")
+    f_ratio_red = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="right", num_format="0.0%")
+    f_ratio_amb = F(bg_color=AMB_BG, font_color=AMB_FG, bold=True, align="right", num_format="0.0%")
     f_err_cat = F(bg_color=RED_BG, font_color=RED_FG, bold=True, align="center")
     f_ok_row = F(bg_color=GRN_BG, font_color=GRN_FG, bold=True, align="left")
 
@@ -574,6 +637,104 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     _apply_adaptive_widths(ws2, g_headers, g_min_w, g_lens)
     if gainers:
         ws2.autofilter(3, 0, 3 + len(gainers), len(g_headers) - 1)
+
+    # =====================================================================
+    # TAB 3: ON-CHAIN ANALYTICS (FREE DEX LIQUIDITY, BUY/SELL FLOW & TVL)
+    # =====================================================================
+    onchain = snapshot.get("onchain") or {}
+    oc_coins = onchain.get("coins") or {}
+    oc_banner = _fmt_onchain_banner(onchain)
+    oc_covered = sum(1 for _, _, _, _, _, c in enriched if oc_coins.get(c.get("symbol", "")))
+
+    oc_headers = [
+        "Coin", "Setup", "Price", "Chain / DEX", "DEX Liq", "DEX Vol 24h",
+        "Buys / Sells", "Buy %", "Liq / OI", "Protocol TVL", "TVL 7d %",
+        "MCap / TVL", "Fees 24h", "Signal",
+    ]
+    oc_min_w = [9.5, 13, 10, 18, 10, 11, 13, 8, 8.5, 11, 9, 10, 10, 14]
+    oc_lens = {}
+    ws_oc = wb.add_worksheet("On-Chain")
+    setup_sheet(
+        ws_oc,
+        "ON-CHAIN ANALYTICS — DEX LIQUIDITY, FLOW & TVL",
+        f"Time: {sched}{oc_banner}   |   Covered: {oc_covered}/{len(enriched)}",
+        oc_headers,
+    )
+
+    for idx, (_, _, _, _, tag, c) in enumerate(enriched):
+        r = 4 + idx
+        z = idx % 2
+        ws_oc.set_row(r, 20)
+        sym = c.get("symbol", "")
+        oc = oc_coins.get(sym) or {}
+        oi_usd = c.get("oi_usd") if c.get("oi_usd") is not None else venue_oi.get(sym)
+        mcap = c.get("mcap")
+
+        chain = oc.get("top_chain")
+        dex = oc.get("top_dex")
+        cd_txt = f"{chain} ({dex})" if (chain and dex) else (chain or dex or "-")
+        liq = oc.get("dex_liq")
+        dvol = oc.get("dex_vol_24h")
+        buys, sells = oc.get("buys_24h"), oc.get("sells_24h")
+        bs_txt = f"{_fmt_count_compact(buys)} / {_fmt_count_compact(sells)}" if (buys is not None and sells is not None and (buys + sells) > 0) else "-"
+        bp = oc.get("buy_pct")
+        liq_oi = (liq / oi_usd) if (liq is not None and oi_usd and oi_usd > 0) else None
+        tvl = oc.get("tvl")
+        tvl7 = oc.get("tvl_7d_chg")
+        mcap_tvl = (mcap / tvl) if (mcap and tvl and tvl > 0) else None
+        fees24 = oc.get("fees_24h")
+        sig_txt, sig_kind = _onchain_signal(oc, oi_usd)
+
+        liq_txt = _fmt_usd_compact(liq)
+        dvol_txt = _fmt_usd_compact(dvol)
+        tvl_txt = _fmt_usd_compact(tvl)
+        fees_txt = _fmt_usd_compact(fees24)
+
+        ws_oc.write(r, 0, sym, f_coin[z])
+        ws_oc.write(r, 1, tag, setup_fmt(tag))
+        write_price(ws_oc, r, 2, c.get("price"), z)
+        ws_oc.write(r, 3, cd_txt, f_src[z])
+        ws_oc.write(r, 4, liq_txt, f_vol[z])
+        ws_oc.write(r, 5, dvol_txt, f_vol[z])
+        ws_oc.write(r, 6, bs_txt, f_txt_ctr[z])
+
+        if bp is not None:
+            bp_fmt = f_ratio_grn if bp >= 0.55 else (f_ratio_red if bp <= 0.45 else f_ratio_neu[z])
+            ws_oc.write_number(r, 7, float(bp), bp_fmt)
+        else:
+            ws_oc.write(r, 7, "-", f_txt_ctr[z])
+
+        if liq_oi is not None:
+            lo_fmt = f_ratio_red if liq_oi < 0.05 else (f_ratio_amb if liq_oi < 0.15 else (f_ratio_grn if liq_oi >= 0.25 else f_ratio_neu[z]))
+            ws_oc.write_number(r, 8, float(liq_oi), lo_fmt)
+        else:
+            ws_oc.write(r, 8, "-", f_txt_ctr[z])
+
+        ws_oc.write(r, 9, tvl_txt, f_vol[z])
+
+        if tvl7 is not None:
+            ws_oc.write_number(r, 10, float(tvl7), pct_fmt(tvl7, z))
+        else:
+            ws_oc.write(r, 10, "-", f_txt_ctr[z])
+
+        if mcap_tvl is not None:
+            mt_txt = f"{mcap_tvl:.1f}x"
+            mt_fmt = f_txt_amb if mcap_tvl >= 5.0 else (f_txt_grn if mcap_tvl <= 1.5 else f_txt_ctr[z])
+            ws_oc.write(r, 11, mt_txt, mt_fmt)
+        else:
+            ws_oc.write(r, 11, "-", f_txt_ctr[z])
+
+        ws_oc.write(r, 12, fees_txt, f_vol[z])
+
+        sig_fmt = f_txt_red if sig_kind == "red" else (f_txt_grn if sig_kind == "grn" else (f_txt_cool if sig_kind == "cool" else f_txt_ctr[z]))
+        ws_oc.write(r, 13, sig_txt, sig_fmt)
+
+        for ci, txt in ((0, sym), (1, tag), (3, cd_txt), (4, liq_txt), (5, dvol_txt), (6, bs_txt), (9, tvl_txt), (12, fees_txt), (13, sig_txt)):
+            oc_lens[ci] = max(oc_lens.get(ci, 0), len(str(txt)))
+
+    _apply_adaptive_widths(ws_oc, oc_headers, oc_min_w, oc_lens)
+    if enriched:
+        ws_oc.autofilter(3, 0, 3 + len(enriched), len(oc_headers) - 1)
 
     # =====================================================================
     # TAB 3: ERRORS ONLY (STRICT ERROR REPORTING — ZERO EXCESS DATA)
