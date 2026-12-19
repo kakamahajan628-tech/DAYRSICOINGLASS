@@ -598,3 +598,220 @@ def fear_and_greed():
     except Exception:
         pass
     return None
+
+
+_CHAIN_LABELS = {
+    "ethereum": "Ethereum", "solana": "Solana", "bsc": "BSC", "base": "Base",
+    "arbitrum": "Arbitrum", "optimism": "Optimism", "polygon": "Polygon",
+    "avalanche": "Avalanche", "sui": "Sui", "ton": "TON", "aptos": "Aptos",
+    "near": "NEAR", "tron": "Tron", "fantom": "Fantom", "linea": "Linea",
+    "scroll": "Scroll", "blast": "Blast", "mantle": "Mantle", "berachain": "Berachain",
+    "sonic": "Sonic", "hyperliquid": "Hyperliquid", "hyperliquid_l1": "Hyperliquid",
+}
+
+
+def fetch_onchain_macro(_deadline=None):
+    """Lightweight, 100% free macro on-chain metrics (DeFiLlama + Mempool.space). Fails soft."""
+    macro = {}
+    # 1. Global Stablecoins MCap & 7d net mint/burn flow (DeFiLlama)
+    try:
+        stables = public_json("https://stablecoins.llama.fi", "/stablecoins",
+                              _deadline=_deadline, _max_bytes=8*1024*1024, includePrices="false")
+        assets = stables.get("peggedAssets") if isinstance(stables, dict) else None
+        if isinstance(assets, list):
+            cur_tot = prev_tot = 0.0
+            for a in assets:
+                cur = num((a.get("circulating") or {}).get("peggedUSD"))
+                prv = num((a.get("circulatingPrevWeek") or {}).get("peggedUSD"))
+                if cur and cur > 0:
+                    cur_tot += cur
+                    if prv and prv > 0:
+                        prev_tot += prv
+            if cur_tot > 0:
+                macro["stable_mcap"] = cur_tot
+                if prev_tot > 0:
+                    macro["stable_7d_chg"] = cur_tot / prev_tot - 1.0
+                    macro["stable_7d_net"] = cur_tot - prev_tot
+    except Exception:
+        pass
+    # 2. Global DEX 24h volume & change (DeFiLlama)
+    try:
+        dexs = public_json("https://api.llama.fi", "/overview/dexs",
+                           _deadline=_deadline, _max_bytes=4*1024*1024,
+                           excludeTotalDataChart="true", excludeTotalDataChartBreakdown="true")
+        if isinstance(dexs, dict):
+            t24 = num(dexs.get("total24h"))
+            c1d = num(dexs.get("change_1d"))
+            if t24 and t24 > 0:
+                macro["dex_vol_24h"] = t24
+            if c1d is not None:
+                macro["dex_vol_1d_chg"] = c1d / 100.0
+    except Exception:
+        pass
+    # 3. BTC Mempool recommended fee & pending tx count (Mempool.space)
+    try:
+        fees = public_json("https://mempool.space", "/api/v1/fees/recommended",
+                           _deadline=_deadline, _max_bytes=64*1024)
+        if isinstance(fees, dict) and num(fees.get("halfHourFee")) is not None:
+            macro["btc_fee_sat"] = int(num(fees.get("halfHourFee")))
+    except Exception:
+        pass
+    try:
+        mp = public_json("https://mempool.space", "/api/mempool",
+                         _deadline=_deadline, _max_bytes=64*1024)
+        if isinstance(mp, dict) and num(mp.get("count")) is not None:
+            macro["btc_mempool_tx"] = int(num(mp.get("count")))
+    except Exception:
+        pass
+    return macro
+
+
+def fetch_defillama_protocols(_deadline=None):
+    """Map ticker symbol -> {tvl, tvl_7d_chg, fees_24h, chain, protocol} from free DeFiLlama bulk APIs."""
+    by_sym, by_name = {}, {}
+    try:
+        protos = public_json("https://api.llama.fi", "/protocols",
+                             _deadline=_deadline, _max_bytes=16*1024*1024)
+        if isinstance(protos, list):
+            for x in protos:
+                sym = str(x.get("symbol") or "").strip().upper()
+                tvl = num(x.get("tvl"))
+                if not sym or sym == "-" or tvl is None or tvl <= 0:
+                    continue
+                if sym not in by_sym or tvl > by_sym[sym]["tvl"]:
+                    c7 = num(x.get("change_7d"))
+                    rec = {
+                        "tvl": tvl,
+                        "tvl_7d_chg": (c7 / 100.0) if c7 is not None else None,
+                        "chain": str(x.get("chain") or ""),
+                        "protocol": str(x.get("name") or ""),
+                        "slug": str(x.get("slug") or "").lower(),
+                        "fees_24h": None,
+                    }
+                    by_sym[sym] = rec
+                    if rec["slug"]:
+                        by_name[rec["slug"]] = sym
+                    if rec["protocol"]:
+                        by_name[rec["protocol"].lower()] = sym
+        release_memory()
+    except Exception:
+        pass
+    try:
+        fees = public_json("https://api.llama.fi", "/overview/fees",
+                           _deadline=_deadline, _max_bytes=6*1024*1024,
+                           excludeTotalDataChart="true", excludeTotalDataChartBreakdown="true")
+        for x in (fees.get("protocols") or []) if isinstance(fees, dict) else []:
+            f24 = num(x.get("total24h"))
+            if f24 is None or f24 <= 0:
+                continue
+            slug = str(x.get("slug") or "").lower()
+            name = str(x.get("name") or "").lower()
+            sym = by_name.get(slug) or by_name.get(name)
+            if sym and sym in by_sym:
+                prev = by_sym[sym].get("fees_24h") or 0.0
+                by_sym[sym]["fees_24h"] = max(prev, f24)
+    except Exception:
+        pass
+    return by_sym
+
+
+def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
+    """Fetch price-verified on-chain DEX liquidity, 24h volume & buy/sell txns for one coin."""
+    try:
+        data = public_json("https://api.dexscreener.com", "/latest/dex/search",
+                           _deadline=_deadline, _max_bytes=512*1024, q=symbol)
+        pairs = data.get("pairs") if isinstance(data, dict) else None
+        if not isinstance(pairs, list):
+            return None
+        sym_u = symbol.upper()
+        seen = set()
+        total_liq = total_vol = 0.0
+        buys = sells = 0
+        top_liq = 0.0
+        top_chain = top_dex = None
+        matched = 0
+        for p in pairs:
+            base_sym = str((p.get("baseToken") or {}).get("symbol") or "").strip().upper()
+            if base_sym != sym_u:
+                continue
+            p_usd = num(p.get("priceUsd"))
+            if ref_price and ref_price > 0:
+                if not p_usd or p_usd <= 0 or abs(p_usd - ref_price) / ref_price > 0.25:
+                    continue
+            liq = num((p.get("liquidity") or {}).get("usd")) or 0.0
+            if liq < 1000:
+                continue
+            pid = (str(p.get("chainId") or ""), str(p.get("pairAddress") or ""))
+            if pid in seen:
+                continue
+            seen.add(pid)
+            matched += 1
+            total_liq += liq
+            vol24 = num((p.get("volume") or {}).get("h24")) or 0.0
+            total_vol += vol24
+            tx24 = (p.get("txns") or {}).get("h24") or {}
+            buys += int(num(tx24.get("buys")) or 0)
+            sells += int(num(tx24.get("sells")) or 0)
+            if liq > top_liq:
+                top_liq = liq
+                ch_raw = str(p.get("chainId") or "").lower()
+                top_chain = _CHAIN_LABELS.get(ch_raw, ch_raw.title() if ch_raw else None)
+                dex_raw = str(p.get("dexId") or "").replace("-", " ").replace("_", " ").strip()
+                top_dex = dex_raw.title() if dex_raw else None
+        if not matched:
+            return None
+        tot_tx = buys + sells
+        return {
+            "dex_liq": total_liq,
+            "dex_vol_24h": total_vol,
+            "buys_24h": buys,
+            "sells_24h": sells,
+            "buy_pct": (buys / tot_tx) if tot_tx > 0 else None,
+            "top_chain": top_chain,
+            "top_dex": top_dex,
+            "pair_count": matched,
+        }
+    except Exception:
+        return None
+
+
+def fetch_onchain_bundle(symbols, prices_map=None, _deadline=None):
+    """Fetch bounded, fail-soft on-chain snapshot (macro + DeFiLlama TVL/Fees + DexScreener pools)."""
+    prices_map = prices_map or {}
+    sub_deadline = min(_deadline, time.monotonic() + 30) if _deadline else (time.monotonic() + 30)
+    macro = fetch_onchain_macro(_deadline=sub_deadline)
+    protos = fetch_defillama_protocols(_deadline=sub_deadline)
+    target_syms = sorted({str(s).upper() for s in (symbols or []) if s})[:60]
+    dex_map = {}
+
+    def one(sym):
+        if time.monotonic() >= sub_deadline:
+            return sym, None
+        res = fetch_dexscreener_coin(sym, prices_map.get(sym), _deadline=sub_deadline)
+        time.sleep(0.12)
+        return sym, res
+
+    if target_syms and time.monotonic() < sub_deadline:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="dex_oc") as pool:
+            for sym, res in pool.map(one, target_syms):
+                if res:
+                    dex_map[sym] = res
+
+    coins_out = {}
+    for sym in target_syms:
+        d = dex_map.get(sym) or {}
+        pr = protos.get(sym) or {}
+        if d or pr:
+            coins_out[sym] = {
+                "top_chain": d.get("top_chain") or (pr.get("chain") or None),
+                "top_dex": d.get("top_dex"),
+                "dex_liq": d.get("dex_liq"),
+                "dex_vol_24h": d.get("dex_vol_24h"),
+                "buys_24h": d.get("buys_24h"),
+                "sells_24h": d.get("sells_24h"),
+                "buy_pct": d.get("buy_pct"),
+                "tvl": pr.get("tvl"),
+                "tvl_7d_chg": pr.get("tvl_7d_chg"),
+                "fees_24h": pr.get("fees_24h"),
+            }
+    return {"captured_at": stamp(), "epoch": time.time(), "macro": macro, "coins": coins_out}
