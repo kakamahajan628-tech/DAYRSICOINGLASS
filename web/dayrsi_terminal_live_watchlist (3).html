@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080d18">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>DAYRSI Terminal — Live Watchlist</title>
+<style>
+:root{
+  --bg:#070b14; --bg2:#0d1424; --card:#111a2e; --card-hover:#17233d;
+  --border:#1d2a44; --border-hi:#304263;
+  --text:#f1f5f9; --muted:#94a3b8; --dim:#64748b;
+  --accent:#38bdf8; --accent-bg:rgba(56,189,248,.13);
+  --red:#f87171; --red-bg:rgba(239,68,68,.16); --red-bd:rgba(239,68,68,.38);
+  --amb:#fbbf24; --amb-bg:rgba(245,158,11,.15); --amb-bd:rgba(245,158,11,.38);
+  --grn:#34d399; --grn-bg:rgba(16,185,129,.15); --grn-bd:rgba(16,185,129,.38);
+  --cool:#94a3b8; --cool-bg:rgba(148,163,184,.12);
+  --shadow:0 10px 30px rgba(0,0,0,.38);
+  --radius:14px;
+}
+[data-theme="light"]{
+  --bg:#f1f5f9; --bg2:#ffffff; --card:#ffffff; --card-hover:#f8fafc;
+  --border:#e2e8f0; --border-hi:#cbd5e1;
+  --text:#0f172a; --muted:#475569; --dim:#64748b;
+  --accent:#0284c7; --accent-bg:rgba(2,132,199,.10);
+  --red:#b91c1c; --red-bg:#fee2e2; --red-bd:#fecaca;
+  --amb:#92400e; --amb-bg:#fef3c7; --amb-bd:#fde68a;
+  --grn:#166534; --grn-bg:#dcfce7; --grn-bd:#bbf7d0;
+  --cool:#475569; --cool-bg:#e2e8f0;
+  --shadow:0 4px 18px rgba(15,23,42,.08);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;font-size:14px;line-height:1.45;min-height:100vh}
+.num{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+
+/* Topbar */
+.topbar{position:sticky;top:0;z-index:40;background:rgba(7,11,20,.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--border);padding:11px 20px}
+[data-theme="light"] .topbar{background:rgba(255,255,255,.92)}
+.topbar-in{max-width:1680px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#0ea5e9,#6366f1);display:grid;place-items:center;font-weight:800;font-size:14px;color:#fff;letter-spacing:-.5px;box-shadow:0 4px 14px rgba(14,165,233,.35)}
+.brand h1{margin:0;font-size:17px;font-weight:700;letter-spacing:-.3px}
+.brand .sub{font-size:11.5px;color:var(--muted)}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill-status{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;font-size:11.5px;font-weight:700;border:1px solid var(--border-hi);background:var(--card)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--grn);box-shadow:0 0 8px var(--grn)}
+.dot.warn{background:var(--amb);box-shadow:0 0 8px var(--amb)}
+.dot.err{background:var(--red);box-shadow:0 0 8px var(--red)}
+.btn{appearance:none;border:1px solid var(--border-hi);background:var(--card);color:var(--text);padding:7px 12px;border-radius:9px;font-size:12.5px;font-weight:600;cursor:pointer;transition:.15s;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn-ghost{background:transparent}
+.btn-accent{background:var(--accent-bg);border-color:var(--accent);color:var(--accent)}
+
+/* Pulse dot for live squeezes */
+@keyframes pulseRing{0%{box-shadow:0 0 0 0 rgba(248,113,113,.7)}70%{box-shadow:0 0 0 7px rgba(248,113,113,0)}100%{box-shadow:0 0 0 0 rgba(248,113,113,0)}}
+@keyframes pulseGrn{0%{box-shadow:0 0 0 0 rgba(52,211,153,.7)}70%{box-shadow:0 0 0 7px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
+.pdot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle}
+.pdot-red{background:var(--red);animation:pulseRing 1.6s infinite}
+.pdot-grn{background:var(--grn);animation:pulseGrn 1.6s infinite}
+.pdot-amb{background:var(--amb)}
+
+/* Main Container */
+.wrap{max-width:1680px;margin:0 auto;padding:18px 20px 84px}
+
+/* KPI Grid */
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:13px 15px;box-shadow:var(--shadow);transition:.15s}
+.kpi.clickable{cursor:pointer}
+.kpi.clickable:hover{border-color:var(--accent);transform:translateY(-1px)}
+.kpi-lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;margin-bottom:4px}
+.kpi-val{font-size:19px;font-weight:800;letter-spacing:-.3px}
+.kpi-sub{font-size:12px;color:var(--muted);margin-top:2px}
+
+/* Controls & Presets */
+.controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.tabs{display:flex;gap:6px;background:var(--card);padding:4px;border-radius:11px;border:1px solid var(--border);overflow-x:auto;max-width:100%}
+.tab{border:none;background:transparent;color:var(--muted);padding:7px 14px;border-radius:8px;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap;transition:.15s}
+.tab.active{background:var(--accent);color:#fff}
+.tab .cnt{opacity:.85;font-weight:700;margin-left:4px;font-size:11px}
+
+.filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;justify-content:flex-end}
+.search{background:var(--card);border:1px solid var(--border-hi);color:var(--text);padding:8px 12px;border-radius:9px;font-size:13px;min-width:180px;outline:none}
+.search:focus{border-color:var(--accent)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chip{border:1px solid var(--border);background:var(--card);color:var(--muted);padding:6px 11px;border-radius:999px;font-size:11.5px;font-weight:700;cursor:pointer;transition:.15s}
+.chip.active{background:var(--accent-bg);border-color:var(--accent);color:var(--accent)}
+.chip.red.active{background:var(--red-bg);border-color:var(--red-bd);color:var(--red)}
+.chip.amb.active{background:var(--amb-bg);border-color:var(--amb-bd);color:var(--amb)}
+.chip.grn.active{background:var(--grn-bg);border-color:var(--grn-bd);color:var(--grn)}
+
+.preset-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--bg2);flex-wrap:wrap}
+.preset-lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:700}
+
+/* Badges */
+.tag{display:inline-flex;align-items:center;justify-content:center;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.02em;white-space:nowrap}
+.t-red{background:var(--red-bg);color:var(--red);border:1px solid var(--red-bd)}
+.t-amb{background:var(--amb-bg);color:var(--amb);border:1px solid var(--amb-bd)}
+.t-grn{background:var(--grn-bg);color:var(--grn);border:1px solid var(--grn-bd)}
+.t-cool{background:var(--cool-bg);color:var(--cool);border:1px solid transparent}
+.c-red{color:var(--red);font-weight:700}
+.c-grn{color:var(--grn);font-weight:700}
+.c-amb{color:var(--amb);font-weight:700}
+.c-muted{color:var(--muted)}
+
+/* Visual Mini Bars */
+.mbar{width:76px;height:6px;border-radius:999px;background:var(--border);overflow:hidden;display:inline-flex;vertical-align:middle;margin-left:6px}
+.mbar-g{background:var(--grn);height:100%}
+.mbar-r{background:var(--red);height:100%}
+.mbar-a{background:var(--amb);height:100%}
+.mbar-c{background:var(--accent);height:100%}
+.rbar-wrap{margin-top:8px}
+.rbar-lbls{display:flex;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-bottom:3px}
+.rbar{position:relative;height:6px;border-radius:999px;background:var(--border);overflow:hidden}
+.rbar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--grn))}
+.rbar-fill.short-dump{background:linear-gradient(90deg,var(--amb),var(--red))}
+
+/* Desktop Table */
+.panel{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:12.5px;white-space:nowrap}
+thead th{position:sticky;top:0;z-index:5;background:var(--bg2);color:var(--muted);font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;padding:11px 10px;border-bottom:1px solid var(--border-hi);text-align:right;cursor:pointer;user-select:none}
+thead th:first-child,thead th:nth-child(2){text-align:left}
+thead th:hover{color:var(--accent)}
+thead th.sorted{color:var(--accent)}
+tbody td{padding:10px 10px;border-bottom:1px solid var(--border);text-align:right;vertical-align:middle}
+tbody td:first-child,tbody td:nth-child(2){text-align:left}
+tbody tr{cursor:pointer;transition:background .12s}
+tbody tr:hover td{background:var(--card-hover)}
+tbody td.sticky-1,thead th.sticky-1{position:sticky;left:0;z-index:6;background:var(--card);border-right:1px solid var(--border)}
+thead th.sticky-1{z-index:8;background:var(--bg2)}
+tbody tr:hover td.sticky-1{background:var(--card-hover)}
+.sym{font-weight:800;font-size:13px;letter-spacing:.01em}
+
+/* Mobile Card View */
+.cards{display:none;gap:10px;flex-direction:column}
+.mcard{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:13px 14px;box-shadow:var(--shadow)}
+.mcard-top{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}
+.mcard-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mcard-sym{font-size:16px;font-weight:800}
+.mcard-right{text-align:right}
+.mcard-price{font-size:15px;font-weight:700}
+.mcard-rsi{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:10px}
+.rsi-box{background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 4px;text-align:center}
+.rsi-box .tf{font-size:9.5px;color:var(--muted);font-weight:700;display:block;margin-bottom:2px}
+.rsi-box .rv{font-size:12.5px;font-weight:800}
+.mcard-meta{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:9px;padding-top:8px;border-top:1px dashed var(--border);font-size:11.5px;color:var(--muted);flex-wrap:wrap}
+.mcard-details{display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.mcard.open .mcard-details{display:grid}
+.kv{background:var(--bg2);padding:7px 9px;border-radius:8px;border:1px solid var(--border)}
+.kv span{display:block;font-size:10px;color:var(--muted);text-transform:uppercase}
+.kv strong{font-size:12.5px}
+.mcard-foot{grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;margin-top:2px}
+
+/* Chart Panel */
+.chart-box{padding:16px}
+.chart-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.sel{background:var(--bg2);color:var(--text);border:1px solid var(--border-hi);padding:8px 12px;border-radius:9px;font-size:13px;font-weight:600}
+.canvas-wrap{position:relative;width:100%}
+canvas{width:100%;height:320px;display:block;border-radius:10px;background:var(--bg2);border:1px solid var(--border);touch-action:none}
+.chart-tip{position:absolute;pointer-events:none;background:rgba(15,23,42,.95);color:#f8fafc;border:1px solid var(--accent);border-radius:8px;padding:6px 10px;font-size:11.5px;font-weight:600;white-space:nowrap;box-shadow:0 8px 20px rgba(0,0,0,.45);z-index:10;display:none}
+[data-theme="light"] .chart-tip{background:#0f172a;color:#fff}
+
+/* Health Grid */
+.health-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;padding:14px}
+.hcard{background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:11px 13px}
+.hcard-t{font-size:11px;text-transform:uppercase;color:var(--muted);font-weight:700;margin-bottom:4px}
+.hcard-v{font-size:13px;font-weight:600;word-break:break-word}
+
+/* Coin Detail Slide-Over Drawer */
+.drawer-bg{position:fixed;inset:0;background:rgba(3,7,18,.68);backdrop-filter:blur(4px);z-index:80;opacity:0;pointer-events:none;transition:opacity .2s}
+.drawer-bg.open{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(540px,100vw);background:var(--bg2);border-left:1px solid var(--border-hi);z-index:90;transform:translateX(100%);transition:transform .24s cubic-bezier(.22,1,.36,1);display:flex;flex-direction:column;box-shadow:-12px 0 40px rgba(0,0,0,.5)}
+.drawer.open{transform:translateX(0)}
+.drawer-hd{padding:15px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.drawer-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.drawer-title h2{margin:0;font-size:20px;font-weight:800;letter-spacing:-.3px}
+.drawer-body{flex:1;overflow-y:auto;padding:16px 18px 28px;display:flex;flex-direction:column;gap:14px}
+.d-price-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.d-price{font-size:26px;font-weight:800;letter-spacing:-.5px}
+.d-links{display:flex;gap:8px;flex-wrap:wrap}
+.d-links a{font-size:11.5px;padding:5px 10px}
+.d-sec-t{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:700;margin-bottom:6px}
+.gauge-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.gauge{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:9px 8px;text-align:center}
+.gauge .tf{font-size:10px;color:var(--muted);font-weight:700}
+.gauge .val{font-size:15px;font-weight:800;margin:3px 0}
+.gauge-bar{height:5px;border-radius:999px;background:var(--border);overflow:hidden;position:relative;margin-top:4px}
+.gauge-fill{height:100%;border-radius:999px}
+.bar-card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.bar-head{display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:5px}
+.split-bar{height:8px;border-radius:999px;background:var(--border);overflow:hidden;display:flex}
+.d-kv-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.drawer canvas{height:210px}
+
+/* Mobile Bottom Nav */
+.bnav{display:none;position:fixed;left:0;right:0;bottom:0;z-index:60;background:rgba(13,20,36,.95);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-top:1px solid var(--border-hi);padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
+[data-theme="light"] .bnav{background:rgba(255,255,255,.96)}
+.bnav-in{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;max-width:600px;margin:0 auto}
+.bnav-btn{border:none;background:transparent;color:var(--muted);padding:6px 2px;border-radius:10px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10.5px;font-weight:700;cursor:pointer;position:relative}
+.bnav-btn.active{color:var(--accent);background:var(--accent-bg)}
+.bnav-ic{font-size:16px;line-height:1}
+.bnav-badge{position:absolute;top:2px;right:12%;background:var(--red);color:#fff;font-size:9px;font-weight:800;padding:1px 5px;border-radius:999px;line-height:1.2}
+.bnav-badge:empty{display:none}
+
+.empty{padding:36px 16px;text-align:center;color:var(--muted)}
+.hidden{display:none!important}
+footer{text-align:center;color:var(--dim);font-size:11.5px;margin-top:26px}
+
+@media (max-width:960px){
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .desktop-only{display:none!important}
+  .cards{display:flex}
+  .bnav{display:block}
+  .tabs{display:none}
+  .wrap{padding:12px 12px 92px}
+  .topbar{padding:10px 12px}
+  .brand .sub{display:none}
+  .filters{justify-content:stretch}
+  .search{flex:1;min-width:0}
+  .drawer{top:auto;left:0;right:0;bottom:0;width:100vw;height:88vh;border-left:none;border-top:1px solid var(--border-hi);border-radius:18px 18px 0 0;transform:translateY(100%)}
+  .drawer.open{transform:translateY(0)}
+  .d-kv-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <div class="logo">DR</div>
+      <div>
+        <h1>DAYRSI Terminal</h1>
+        <div class="sub" id="sub-line">Live Crypto RSI · MFI · Squeeze Monitor</div>
+      </div>
+    </div>
+    <div class="actions">
+      <span class="pill-status"><span class="dot" id="st-dot"></span><span id="st-txt">Loading…</span></span>
+      <button class="btn" id="themeBtn" type="button" title="Switch Dark/Light theme">Light</button>
+      <button class="btn btn-accent" id="refresh" type="button">Refresh</button>
+      <form method="post" action="/logout" style="margin:0"><button class="btn btn-ghost" type="submit">Sign out</button></form>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- KPI Summary Strip -->
+  <section class="kpis">
+    <div class="kpi"><div class="kpi-lbl">Bitcoin (BTC)</div><div class="kpi-val num" id="kpi-btc">—</div><div class="kpi-sub" id="kpi-fng">Fear &amp; Greed: —</div></div>
+    <div class="kpi clickable" id="kpi-sw-card"><div class="kpi-lbl">Short Watch</div><div class="kpi-val num c-red" id="kpi-sw">0</div><div class="kpi-sub">Macro hot + 1H/4H cooled</div></div>
+    <div class="kpi clickable" id="kpi-sq-card"><div class="kpi-lbl">Live Squeezes</div><div class="kpi-val num c-amb" id="kpi-sq">0</div><div class="kpi-sub" id="kpi-sq-sub">Short &amp; Long tracker</div></div>
+    <div class="kpi"><div class="kpi-lbl">Last Scan (IST)</div><div class="kpi-val num" id="kpi-time">—</div><div class="kpi-sub" id="kpi-cov">6-Exchange Consolidated</div></div>
+  </section>
+
+  <!-- Desktop Tabs & Search/Filter Controls -->
+  <section class="controls">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="watchlist">Watchlist <span class="cnt" id="cnt-wl">0</span></button>
+      <button class="tab" data-tab="gainers">Top Gainers <span class="cnt" id="cnt-tg">0</span></button>
+      <button class="tab" data-tab="squeezes">Squeezes <span class="cnt" id="cnt-sq">0</span></button>
+      <button class="tab" data-tab="chart">7D Chart</button>
+      <button class="tab" data-tab="health">Health</button>
+    </div>
+    <div class="filters" id="filter-bar">
+      <input class="search" id="search" type="search" placeholder="Search coin (e.g. EVAA, QNT)…" autocomplete="off">
+      <div class="chips" id="chips">
+        <button class="chip active" data-setup="ALL">All</button>
+        <button class="chip red" data-setup="SHORT WATCH">Short Watch</button>
+        <button class="chip amb" data-setup="PEAK HEAT">Peak Heat</button>
+        <button class="chip" data-setup="LOCAL HEAT">Local Heat</button>
+        <button class="chip" data-setup="COOLED">Cooled</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 1: WATCHLIST -->
+  <section id="view-watchlist">
+    <div class="panel desktop-only">
+      <div class="preset-bar">
+        <span class="preset-lbl">Column View</span>
+        <div class="chips" id="preset-chips">
+          <button class="chip active" data-preset="ALL">All 25 Columns</button>
+          <button class="chip" data-preset="SQUEEZE">Squeeze &amp; Leverage</button>
+          <button class="chip" data-preset="RSI">RSI &amp; Heat</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr id="wl-head"></tr></thead>
+          <tbody id="wl-body"></tbody>
+        </table>
+      </div>
+      <div class="empty hidden" id="wl-empty">No matching coins in watchlist.</div>
+    </div>
+    <div class="cards" id="wl-mobile"></div>
+  </section>
+
+  <!-- TAB 2: TOP GAINERS -->
+  <section id="view-gainers" class="hidden">
+    <div class="panel desktop-only">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="sticky-1">#</th>
+              <th>Coin</th>
+              <th>Source</th>
+              <th>Price</th>
+              <th>Day %</th>
+              <th>Vol 24h</th>
+              <th>OI</th>
+              <th>Fund %</th>
+              <th>Prem %</th>
+              <th>Vol x</th>
+              <th>RSI 1H</th>
+              <th>RSI 4H</th>
+              <th>RSI 1D</th>
+              <th>RSI 1W</th>
+              <th>MFI 1D</th>
+              <th>Gainer On</th>
+            </tr>
+          </thead>
+          <tbody id="tg-body"></tbody>
+        </table>
+      </div>
+      <div class="empty hidden" id="tg-empty">No top gainers in this snapshot.</div>
+    </div>
+    <div class="cards" id="tg-mobile"></div>
+  </section>
+
+  <!-- TAB 3: SQUEEZES -->
+  <section id="view-squeezes" class="hidden">
+    <div class="kpis" id="sq-stats-grid">
+      <div class="kpi"><div class="kpi-lbl">Live Squeezes</div><div class="kpi-val num" id="sq-k-live">0</div><div class="kpi-sub" id="sq-k-split">Short: 0 · Long: 0</div></div>
+      <div class="kpi"><div class="kpi-lbl">Exhausted (Ready)</div><div class="kpi-val num c-grn" id="sq-k-exh">0</div><div class="kpi-sub">Top/Bottom absorption</div></div>
+      <div class="kpi"><div class="kpi-lbl">Avg Short Squeeze</div><div class="kpi-val num" id="sq-k-savg">—</div><div class="kpi-sub" id="sq-k-scnt">14d history</div></div>
+      <div class="kpi"><div class="kpi-lbl">Avg Long Squeeze</div><div class="kpi-val num" id="sq-k-lavg">—</div><div class="kpi-sub" id="sq-k-lcnt">14d history</div></div>
+    </div>
+    <div class="chips" id="sq-chips" style="margin-bottom:12px">
+      <button class="chip active" data-sq="ALL">All</button>
+      <button class="chip grn" data-sq="SHORT SQUEEZE">Short Squeeze</button>
+      <button class="chip red" data-sq="LONG SQUEEZE">Long Squeeze</button>
+      <button class="chip amb" data-sq="PRE-SQUEEZE">Pre-Squeeze</button>
+      <button class="chip red" data-sq="ACTIVE">Active</button>
+      <button class="chip grn" data-sq="EXHAUSTED">Exhausted</button>
+      <button class="chip" data-sq="ENDED">Ended</button>
+    </div>
+    <div class="panel desktop-only">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="sticky-1">Coin</th>
+              <th>Type</th>
+              <th>Phase</th>
+              <th>Start (IST)</th>
+              <th>End (IST)</th>
+              <th>Duration</th>
+              <th>Start</th>
+              <th>Peak / Low</th>
+              <th>Current</th>
+              <th>Move %</th>
+              <th>Peak Fund %</th>
+              <th>OI Chg %</th>
+              <th>Taker Buy %</th>
+              <th>Vol x</th>
+              <th>Trigger</th>
+            </tr>
+          </thead>
+          <tbody id="sq-body"></tbody>
+        </table>
+      </div>
+      <div class="empty hidden" id="sq-empty">No active or recent squeezes yet.</div>
+    </div>
+    <div class="cards" id="sq-mobile"></div>
+  </section>
+
+  <!-- TAB 4: 7D CHART -->
+  <section id="view-chart" class="hidden">
+    <div class="panel chart-box">
+      <div class="chart-bar">
+        <select class="sel" id="coin"></select>
+        <select class="sel" id="series">
+          <option value="price">Price (USDT)</option>
+          <option value="1h">RSI 1H</option>
+          <option value="4h">RSI 4H</option>
+          <option value="1d">RSI 1D</option>
+          <option value="1w">RSI 1W</option>
+        </select>
+        <span class="c-muted" style="font-size:12px">Hover or drag for exact IST reading</span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="chart" aria-label="Observed coin history"></canvas>
+        <div class="chart-tip num" id="chart-tip"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: SYSTEM HEALTH -->
+  <section id="view-health" class="hidden">
+    <div class="panel">
+      <div style="padding:14px 16px;border-bottom:1px solid var(--border);font-weight:700" id="health-line">Checking heartbeats…</div>
+      <div class="health-grid" id="sources"></div>
+    </div>
+  </section>
+
+  <footer>Auto-refreshes every 60s · DAYRSI Pro Terminal v4.0 · Mobile &amp; PC Responsive</footer>
+</main>
+
+<!-- Coin Detail Slide-Over Drawer -->
+<div class="drawer-bg" id="drawer-bg"></div>
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-hd">
+    <div class="drawer-title">
+      <h2 id="d-sym">BTC</h2>
+      <span class="tag t-cool" id="d-setup">—</span>
+      <span class="c-muted" id="d-src" style="font-size:12px"></span>
+    </div>
+    <button class="btn btn-ghost" id="drawer-close" type="button" aria-label="Close">✕</button>
+  </div>
+  <div class="drawer-body">
+    <div class="d-price-row">
+      <div>
+        <div class="d-price num" id="d-price">—</div>
+        <div class="num" style="font-size:12.5px;margin-top:2px" id="d-sub-chg">—</div>
+      </div>
+      <div class="d-links" id="d-links"></div>
+    </div>
+
+    <div>
+      <div class="d-sec-t">RSI / MFI Heat Strip</div>
+      <div class="gauge-grid" id="d-gauges"></div>
+    </div>
+
+    <div id="d-bars" style="display:flex;flex-direction:column;gap:8px"></div>
+
+    <div>
+      <div class="d-sec-t">7D Observed Chart</div>
+      <div class="chart-bar" style="margin-bottom:8px">
+        <select class="sel" id="d-series" style="padding:5px 10px;font-size:12px">
+          <option value="price">Price (USDT)</option>
+          <option value="1h">RSI 1H</option>
+          <option value="4h">RSI 4H</option>
+          <option value="1d">RSI 1D</option>
+          <option value="1w">RSI 1W</option>
+        </select>
+        <span class="c-muted" style="font-size:11.5px">Hover/touch to inspect</span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="d-chart"></canvas>
+        <div class="chart-tip num" id="d-chart-tip"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="d-sec-t">Derivatives &amp; Market Metrics</div>
+      <div class="d-kv-grid" id="d-kvs"></div>
+    </div>
+  </div>
+</aside>
+
+<!-- Mobile Bottom Navigation -->
+<nav class="bnav" aria-label="Mobile Navigation">
+  <div class="bnav-in">
+    <button class="bnav-btn active" data-tab="watchlist"><span class="bnav-ic">📊</span><span>Watch</span><span class="bnav-badge" id="b-wl"></span></button>
+    <button class="bnav-btn" data-tab="gainers"><span class="bnav-ic">🔥</span><span>Gainers</span></button>
+    <button class="bnav-btn" data-tab="squeezes"><span class="bnav-ic">⚡</span><span>Squeezes</span><span class="bnav-badge" id="b-sq"></span></button>
+    <button class="bnav-btn" data-tab="chart"><span class="bnav-ic">📈</span><span>7D Chart</span></button>
+    <button class="bnav-btn" data-tab="health"><span class="bnav-ic">🩺</span><span>Health</span></button>
+  </div>
+</nav>
+
+<script src="/dashboard.js" defer></script>
+</body>
+</html>
