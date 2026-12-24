@@ -138,7 +138,9 @@ def handler_for(service):
             self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             for key,value in (headers or {}).items(): self.send_header(key,value)
             self.end_headers()
-            if self.command!="HEAD": self.wfile.write(body)
+            if self.command!="HEAD":
+                try: self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError): pass
 
         def send(self,status,payload): return self.respond(status,payload)
 
@@ -182,7 +184,7 @@ def handler_for(service):
                 if not service.engine: return self.send(503,{"error":"Not ready"})
                 if path=="/api/watchlist":
                     latest=service.engine.snapshot() or {}
-                    return self.send(200,{"scheduled_ist":latest.get("scheduled_ist"),"scan_finished_at":latest.get("scan_finished_at"),"status":latest.get("status"),"coins":latest.get("coins",[]),"gainers":latest.get("gainers",[]),"onchain":latest.get("onchain",{}),"sources":latest.get("sources",{})})
+                    return self.send(200,{"scheduled_ist":latest.get("scheduled_ist"),"scan_finished_at":latest.get("scan_finished_at"),"status":latest.get("status"),"coins":latest.get("coins",[]),"gainers":latest.get("gainers",[]),"onchain":latest.get("onchain",{}),"squeezes":latest.get("squeezes",{}),"sources":latest.get("sources",{})})
                 if path=="/api/history":
                     import re
                     symbol=parse_qs(parsed.query).get("coin",[""])[0].upper()
