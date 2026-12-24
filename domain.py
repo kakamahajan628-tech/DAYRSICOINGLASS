@@ -130,8 +130,15 @@ def indicators(candles, frame, now, live=None):
         avg_v = sum(r["v"] for r in ref_slice) / len(ref_slice) if ref_slice else 0.0
         if avg_v > 0:
             vol_ratio = round(rows[use_idx]["v"] / avg_v, 2)
+    taker_buy_pct = None
+    tb_rows = [r for r in rows[-3:] if r.get("tb") is not None and r.get("v", 0) > 0]
+    if tb_rows:
+        tot_v = sum(r["v"] for r in tb_rows)
+        tot_tb = sum(r["tb"] for r in tb_rows)
+        if tot_v > 0:
+            taker_buy_pct = round(min(1.0, max(0.0, tot_tb / tot_v)), 4)
     return {"rsi": rsi(closes), "previous_rsi": rsi(closes[:-1]), "mfi": mfi(rows),
-            "vol_ratio": vol_ratio,
+            "vol_ratio": vol_ratio, "taker_buy_pct": taker_buy_pct,
             "bar_open": rows[-1]["t"], "bar_close": rows[-1]["t"] + seconds,
             "close": rows[-1]["c"], "high": rows[-1]["h"], "low": rows[-1]["l"],
             "volume_base": rows[-1]["v"], "history_bars": len(rows), "live": live, "candles": rows[-8:]}
