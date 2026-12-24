@@ -45,12 +45,12 @@ def public_json(base, path, headers=None, _deadline=None, _max_bytes=8*1024*1024
 _BINANCE_PROXY = os.getenv("BINANCE_PROXY_URL", "").strip().rstrip("/")
 BASES = {"Binance":(_BINANCE_PROXY or os.getenv("BINANCE_FUTURES_BASE", "https://fapi.binance.com").rstrip("/"),
                     _BINANCE_PROXY or os.getenv("BINANCE_SPOT_BASE", "https://data-api.binance.vision").rstrip("/")),
-    "Bybit":("https://api.bybit.com",)*2, "OKX":("https://www.okx.com",)*2,
+    "Bybit":((os.getenv("BYBIT_PROXY_URL", "").strip() or _BINANCE_PROXY or "https://api.bybit.com").rstrip("/"),)*2, "OKX":("https://www.okx.com",)*2,
     "Bitget":("https://api.bitget.com",)*2, "Gate":("https://api.gateio.ws/api/v4",)*2,
     "KuCoin":("https://api-futures.kucoin.com","https://api.kucoin.com")}
 
 
-def candle(t, o, h, l, c, v):
+def candle(t, o, h, l, c, v, tb=None):
     values = [num(x) for x in (t,o,h,l,c,v)]
     if any(x is None for x in values):
         raise ValueError("INVALID_OHLCV")
@@ -58,7 +58,11 @@ def candle(t, o, h, l, c, v):
     if t > 100000000000: t /= 1000
     if min(o,h,l,c) <= 0 or v < 0 or h < max(o,l,c) or l > min(o,h,c):
         raise ValueError("INVALID_OHLCV_RANGE")
-    return dict(t=int(t),o=o,h=h,l=l,c=c,v=v)
+    row = dict(t=int(t),o=o,h=h,l=l,c=c,v=v)
+    tb_v = num(tb)
+    if tb_v is not None and tb_v >= 0:
+        row["tb"] = tb_v
+    return row
 
 
 def utc_days_from_4h(rows):
@@ -102,16 +106,17 @@ class Exchange:
         future = market == "futures"
         found = {}
 
-        def add(base, symbol, price, turnover, factor=1, funding=None, oi_usd=None):
+        def add(base, symbol, price, turnover, factor=1, funding=None, oi_usd=None, funding_interval_h=None):
             base = "BTC" if base == "XBT" else base
             price, turnover, funding, oi_usd = num(price), num(turnover), num(funding), num(oi_usd)
             if not base: return
             if price is not None and price <= 0: price = None
             if oi_usd is not None and oi_usd <= 0: oi_usd = None
+            fi_h = int(num(funding_interval_h)) if num(funding_interval_h) and num(funding_interval_h) > 0 else None
             # Same-symbol identities are checked against the CMC universe separately.
             if base in found: raise ValueError("DUPLICATE_BASE_INSTRUMENT_"+base)
             found[base] = {"exchange":self.name,"market":market,"symbol":symbol,"coin":base,
-                "price":price,"turnover":turnover,"funding_rate":funding,"oi_usd":oi_usd,"factor":num(factor),
+                "price":price,"turnover":turnover,"funding_rate":funding,"funding_interval_h":fi_h,"oi_usd":oi_usd,"factor":num(factor),
                 "status":"OK" if price else "TICKER_MISSING","captured_at":stamp()}
 
         if self.name == "Binance":
@@ -119,11 +124,22 @@ class Exchange:
             metadata_params={} if future else {"permissions":"SPOT","showPermissionSets":"false","symbolStatus":"TRADING"}
             instruments = self.get(market,prefix+"/exchangeInfo",**metadata_params)["symbols"]
             prices = {x["symbol"]:x for x in self.get(market,prefix+"/ticker/24hr")}
+            fi_map = {}
+            if future:
+                try:
+                    for fi in self.get(market, "/fapi/v1/fundingInfo"):
+                        sym_f = fi.get("symbol")
+                        hrs = num(fi.get("fundingIntervalHours"))
+                        if sym_f and hrs and hrs > 0:
+                            fi_map[sym_f] = int(hrs)
+                except Exception:
+                    pass
             for x in instruments:
                 if x.get("quoteAsset") != "USDT" or x.get("status") != "TRADING": continue
                 if future and x.get("contractType") != "PERPETUAL": continue
                 p = prices.get(x["symbol"],{})
-                add(x["baseAsset"],x["symbol"],p.get("lastPrice"),p.get("quoteVolume"))
+                add(x["baseAsset"],x["symbol"],p.get("lastPrice"),p.get("quoteVolume"),
+                    funding_interval_h=fi_map.get(x["symbol"], 8) if future else None)
         elif self.name == "Bybit":
             category = "linear" if future else "spot"
             instruments, cursor = [], ""
@@ -140,7 +156,9 @@ class Exchange:
                 if x.get("quoteCoin") != "USDT" or x.get("status") != "Trading": continue
                 if future and x.get("contractType") != "LinearPerpetual": continue
                 p = prices.get(x["symbol"],{})
-                add(x["baseCoin"],x["symbol"],p.get("lastPrice"),p.get("turnover24h"),funding=p.get("fundingRate") if future else None,oi_usd=p.get("openInterestValue") if future else None)
+                fi_min = num(x.get("fundingInterval")) if future else None
+                fi_h = max(1, int(round(fi_min / 60))) if (fi_min and fi_min > 0) else (8 if future else None)
+                add(x["baseCoin"],x["symbol"],p.get("lastPrice"),p.get("turnover24h"),funding=p.get("fundingRate") if future else None,oi_usd=p.get("openInterestValue") if future else None,funding_interval_h=fi_h)
         elif self.name == "OKX":
             kind = "SWAP" if future else "SPOT"
             instruments = self.get(market,"/api/v5/public/instruments",instType=kind)["data"]
@@ -257,7 +275,7 @@ class Exchange:
         future = market == "futures"
         if self.name == "Binance":
             data = self.get(market,("/fapi/v1" if future else "/api/v3")+"/klines",symbol=symbol,interval=frame,limit=200)
-            return [candle(*x[:6]) for x in data]
+            return [candle(*x[:6], tb=x[9] if len(x) > 9 else None) for x in data]
         if self.name == "Bybit":
             data = self.get(market,"/v5/market/kline",category="linear" if future else "spot",symbol=symbol,
                 interval={"1h":"60","4h":"240","1d":"D","1w":"W"}[frame],limit=200)["result"]["list"]
