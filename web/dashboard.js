@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 
 let snapshot = {}, historyRows = [];
 let activeTab = "watchlist";
+let sqFilter = "ALL";
 let setupFilter = "ALL";
 let searchQ = "";
 let sortKey = "default";
@@ -490,13 +491,108 @@ function drawChart(){
   ctx.textAlign="right"; ctx.fillText(fmtT(maxX)+" IST",w-pad.r,h-10); ctx.textAlign="left";
 }
 
+
+function fmtDur(sec){
+  if(sec==null) return "—";
+  const s=Math.max(0,Math.floor(Number(sec)));
+  if(s<3600) return s>0 ? Math.max(1,Math.floor(s/60))+"m" : "New";
+  const h=s/3600;
+  if(h<48) return h.toFixed(1)+"h";
+  const d=Math.floor(h/24), rh=Math.round(h-d*24);
+  return rh ? d+"d "+rh+"h" : d+"d";
+}
+function fmtIstShort(ts){
+  if(!ts) return "—";
+  const s=String(ts);
+  return s.length>=16 ? s.slice(5,16) : s;
+}
+function renderSqueezes(){
+  const sq = snapshot.squeezes || {};
+  const act = sq.active || [];
+  const hist = sq.history || [];
+  const stats = sq.stats || {};
+  const all = [...act, ...hist];
+  $("cnt-sq").textContent = act.length;
+
+  const sN = act.filter(x=>x.type==="SHORT SQUEEZE").length;
+  const lN = act.filter(x=>x.type==="LONG SQUEEZE").length;
+  const exN = act.filter(x=>x.status==="EXHAUSTED").length;
+  $("sq-k-live").textContent = act.length;
+  $("sq-k-split").textContent = `Short: ${sN} · Long: ${lN}`;
+  $("sq-k-exh").textContent = exN;
+  const ss = stats.short || {}, sl = stats.long || {};
+  $("sq-k-savg").textContent = ss.count ? `${fmtDur(ss.avg_dur_sec)} (${fmtPct(ss.avg_move_pct,0)})` : "—";
+  $("sq-k-scnt").textContent = ss.count ? `${ss.count} squeezes (14d)` : "Tracking live";
+  $("sq-k-lavg").textContent = sl.count ? `${fmtDur(sl.avg_dur_sec)} (${fmtPct(sl.avg_move_pct,0)})` : "—";
+  $("sq-k-lcnt").textContent = sl.count ? `${sl.count} squeezes (14d)` : "Tracking live";
+
+  const filtered = all.filter(ev=>{
+    if(searchQ && !String(ev.symbol||"").toLowerCase().includes(searchQ)) return false;
+    if(sqFilter==="ALL") return true;
+    return ev.type===sqFilter || ev.status===sqFilter;
+  });
+
+  const tbody=$("sq-body"); tbody.replaceChildren();
+  const mob=$("sq-mobile"); mob.replaceChildren();
+  $("sq-empty").classList.toggle("hidden", filtered.length>0);
+
+  const phaseCls = st => st==="EXHAUSTED" ? "t-grn" : (st==="ACTIVE" ? "t-red" : (st==="PRE-SQUEEZE" ? "t-amb" : "t-cool"));
+  const fmtFund = (ef, fih) => {
+    if(ef==null) return "—";
+    const base=(Number(ef)*100>=0?"+":"")+(Number(ef)*100).toFixed(3)+"%";
+    return (fih && Number(fih)<8) ? `${base} (${fih}h)` : base;
+  };
+
+  for(const ev of filtered){
+    const tr=document.createElement("tr");
+    tr.onclick=()=>openChart(ev.symbol);
+    const tdSym=el("td","sticky-1 sym",ev.symbol);
+    const tdType=el("td"); tdType.append(el("span","tag "+(ev.type==="SHORT SQUEEZE"?"t-grn":"t-red"),ev.type));
+    const tdPh=el("td"); tdPh.append(el("span","tag "+phaseCls(ev.status),ev.status));
+    const tdS=el("td","num c-muted",fmtIstShort(ev.start_at));
+    const tdE=el("td","num "+(ev.status==="ENDED"?"c-muted":"c-amb"),ev.status==="ENDED"?fmtIstShort(ev.end_at):"LIVE");
+    const tdD=el("td","num",fmtDur(ev.duration_sec));
+    const tdSp=el("td","num",fmtPrice(ev.start_price));
+    const tdEp=el("td","num",fmtPrice(ev.extreme_price));
+    const tdCp=el("td","num",fmtPrice(ev.current_price));
+    const tdMv=el("td","num "+pctCls(ev.move_pct),fmtPct(ev.move_pct));
+    const fTxt=fmtFund(ev.extreme_fund, ev.fund_interval_h);
+    const tdF=el("td","num "+(ev.fund_interval_h===1?"c-red":pctCls(ev.extreme_fund)),fTxt);
+    const tdOi=el("td","num "+pctCls(ev.oi_chg_pct),ev.oi_chg_pct!=null?fmtPct(ev.oi_chg_pct):"—");
+    const tb=ev.taker_buy_pct;
+    const tdTb=el("td","num "+(tb!=null?(tb<=0.45?"c-red":(tb>=0.55?"c-grn":"")):""),tb!=null?(tb*100).toFixed(0)+"%":"—");
+    const tdVx=el("td","num",ev.max_vol_x!=null?Number(ev.max_vol_x).toFixed(1)+"x":"—");
+    const trig = (ev.trigger||"—") + (ev.status==="ENDED" && ev.end_reason ? " | End: "+ev.end_reason : "");
+    const tdTr=el("td","c-muted",trig);
+    tr.append(tdSym,tdType,tdPh,tdS,tdE,tdD,tdSp,tdEp,tdCp,tdMv,tdF,tdOi,tdTb,tdVx,tdTr);
+    tbody.append(tr);
+
+    // Mobile Card
+    const card=el("div","m-card");
+    const head=el("div","m-head");
+    const hl=el("div","m-left");
+    hl.append(el("span","sym",ev.symbol), el("span","tag "+phaseCls(ev.status),ev.status));
+    const hr=el("div","m-right");
+    hr.append(el("span","num "+pctCls(ev.move_pct),fmtPct(ev.move_pct)), el("span","c-muted num"," · "+fmtDur(ev.duration_sec)));
+    head.append(hl,hr);
+    const sub=el("div","m-sub");
+    sub.append(el("span","tag "+(ev.type==="SHORT SQUEEZE"?"t-grn":"t-red"),ev.type),
+               el("span","num c-muted",`${fmtPrice(ev.start_price)} → ${fmtPrice(ev.extreme_price)} (Now ${fmtPrice(ev.current_price)})`));
+    const det=el("div","c-muted"); det.style.fontSize="11.5px"; det.style.marginTop="6px";
+    det.textContent=`Fund: ${fTxt} · OI: ${ev.oi_chg_pct!=null?fmtPct(ev.oi_chg_pct):"—"} · Taker: ${tb!=null?(tb*100).toFixed(0)+"%":"—"} · ${trig}`;
+    card.append(head,sub,det);
+    card.onclick=()=>openChart(ev.symbol);
+    mob.append(card);
+  }
+}
+
 function switchTab(tab){
   activeTab=tab;
   document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
-  for(const t of ["watchlist","gainers","chart","health"]){
+  for(const t of ["watchlist","gainers","squeezes","chart","health"]){
     $("view-"+t).classList.toggle("hidden",t!==tab);
   }
-  $("filter-bar").classList.toggle("hidden", tab!=="watchlist" && tab!=="gainers");
+  $("filter-bar").classList.toggle("hidden", tab!=="watchlist" && tab!=="gainers" && tab!=="squeezes");
   $("chips").classList.toggle("hidden", tab!=="watchlist");
   if(tab==="chart") loadHistory();
 }
@@ -515,14 +611,19 @@ $("themeBtn").onclick = ()=>{
 };
 
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
-document.querySelectorAll(".chip").forEach(b=>b.onclick=()=>{
+document.querySelectorAll("#chips .chip").forEach(b=>b.onclick=()=>{
   setupFilter=b.dataset.setup;
-  document.querySelectorAll(".chip").forEach(x=>x.classList.toggle("active",x===b));
+  document.querySelectorAll("#chips .chip").forEach(x=>x.classList.toggle("active",x===b));
   renderWatchlist();
+});
+document.querySelectorAll("#sq-chips .chip").forEach(b=>b.onclick=()=>{
+  sqFilter=b.dataset.sq;
+  document.querySelectorAll("#sq-chips .chip").forEach(x=>x.classList.toggle("active",x===b));
+  renderSqueezes();
 });
 $("kpi-sw-card").onclick=()=>{ switchTab("watchlist"); setupFilter="SHORT WATCH"; document.querySelectorAll(".chip").forEach(x=>x.classList.toggle("active",x.dataset.setup==="SHORT WATCH")); renderWatchlist(); };
 $("kpi-heat-card").onclick=()=>{ switchTab("watchlist"); setupFilter="ALL"; document.querySelectorAll(".chip").forEach(x=>x.classList.toggle("active",x.dataset.setup==="ALL")); renderWatchlist(); };
-$("search").oninput=e=>{ searchQ=e.target.value.trim().toLowerCase(); renderWatchlist(); renderGainers(); };
+$("search").oninput=e=>{ searchQ=e.target.value.trim().toLowerCase(); renderWatchlist(); renderGainers(); renderSqueezes(); };
 $("refresh").onclick=refresh;
 $("coin").onchange=loadHistory;
 $("series").onchange=drawChart;
