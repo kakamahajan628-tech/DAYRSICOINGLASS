@@ -97,6 +97,28 @@ def _fmt_supply(circ, max_s):
     return c_s or m_s or "-"
 
 
+
+def _fmt_duration(sec):
+    if sec is None:
+        return "-"
+    s = max(0, int(sec))
+    if s < 3600:
+        return f"{max(1, s // 60)}m" if s > 0 else "New"
+    h = s / 3600.0
+    if h < 48:
+        return f"{h:.1f}h"
+    days = int(h // 24)
+    rem_h = int(round(h - days * 24))
+    return f"{days}d {rem_h}h" if rem_h else f"{days}d"
+
+
+def _fmt_ist_short(ts_str):
+    if not ts_str:
+        return "-"
+    s = str(ts_str)
+    return s[5:16] if len(s) >= 16 else s
+
+
 def _fmt_top10(val):
     if val is None:
         return "-", None
@@ -785,6 +807,100 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         st = str(c.get("status") or "OK")
         if st != "OK":
             errors.append(("Coin", c.get("symbol", "?"), st))
+
+
+    # =====================================================================
+    # TAB 4: SQUEEZES (SHORT SQUEEZE PUMPS + LONG SQUEEZE DUMPS & DURATION)
+    # =====================================================================
+    sq_data = snapshot.get("squeezes") or {}
+    sq_active = sq_data.get("active") or []
+    sq_hist = sq_data.get("history") or []
+    sq_thr = sq_data.get("thresholds") or {}
+    sq_rows = list(sq_active) + list(sq_hist)
+    s_short_n = sum(1 for x in sq_active if x.get("type") == "SHORT SQUEEZE")
+    s_long_n = sum(1 for x in sq_active if x.get("type") == "LONG SQUEEZE")
+    thr_txt = (
+        f"Short: Day>={sq_thr.get('short_day_pct', 15):+.0f}% / Fund<={sq_thr.get('short_fund_pct', -0.03):+.2f}%"
+        f"   |   Long: Day<={sq_thr.get('long_day_pct', -12):+.0f}% / OI<={sq_thr.get('long_oi_drop_pct', -10):+.0f}%"
+    )
+
+    ws_sq = wb.add_worksheet("Squeezes")
+    sq_headers = [
+        "Coin", "Type", "Status", "Start (IST)", "End (IST)", "Duration",
+        "Start Price", "Peak / Low", "Current", "Move %", "Peak Fund %", "OI Chg %", "Vol x", "Trigger Reason",
+    ]
+    sq_min_w = [10, 15, 10, 14, 14, 10, 12, 12, 12, 10, 12, 10, 8, 34]
+    setup_sheet(
+        ws_sq,
+        "SHORT & LONG SQUEEZE TRACKER",
+        f"Time: {sched}   |   Active: {len(sq_active)} (Short: {s_short_n}, Long: {s_long_n})   |   History: {len(sq_hist)}   |   {thr_txt}",
+        sq_headers,
+    )
+    sq_lens = {}
+
+    if not sq_rows:
+        ws_sq.set_row(4, 22)
+        ws_sq.write(4, 0, "-", f_txt_ctr[0])
+        ws_sq.write(4, 1, "No active or recent squeezes yet (tracking live every 30m scan).", f_txt_left[0])
+    else:
+        for idx, ev in enumerate(sq_rows):
+            r = 4 + idx
+            z = idx % 2
+            ws_sq.set_row(r, 20)
+            sym = str(ev.get("symbol") or "?")
+            stype = str(ev.get("type") or "SHORT SQUEEZE")
+            st = str(ev.get("status") or "ACTIVE")
+            s_at = _fmt_ist_short(ev.get("start_at"))
+            e_at = _fmt_ist_short(ev.get("end_at")) if st == "ENDED" else "LIVE"
+            dur_txt = _fmt_duration(ev.get("duration_sec"))
+            mv = ev.get("move_pct")
+            ef = ev.get("extreme_fund")
+            oic = ev.get("oi_chg_pct")
+            vx = ev.get("max_vol_x")
+            trig = str(ev.get("trigger") or "-")
+            if st == "ENDED" and ev.get("end_reason"):
+                trig = f"{trig} | End: {ev['end_reason']}"
+
+            ws_sq.write(r, 0, sym, f_coin[z])
+            ws_sq.write(r, 1, stype, f_txt_grn if stype == "SHORT SQUEEZE" else f_txt_red)
+            ws_sq.write(r, 2, st, f_txt_amb if st == "ACTIVE" else f_txt_cool)
+            ws_sq.write(r, 3, s_at, f_txt_ctr[z])
+            ws_sq.write(r, 4, e_at, f_txt_amb if st == "ACTIVE" else f_txt_ctr[z])
+            ws_sq.write(r, 5, dur_txt, f_txt_ctr[z])
+            write_price(ws_sq, r, 6, ev.get("start_price"), z)
+            write_price(ws_sq, r, 7, ev.get("extreme_price"), z)
+            write_price(ws_sq, r, 8, ev.get("current_price"), z)
+
+            if mv is not None:
+                mv_f = float(mv)
+                ws_sq.write_number(r, 9, mv_f, f_pct_grn if mv_f >= 0.05 else (f_pct_red if mv_f <= -0.05 else f_pct_neu[z]))
+            else:
+                ws_sq.write(r, 9, "-", f_txt_ctr[z])
+
+            if ef is not None:
+                ws_sq.write_number(r, 10, float(ef), fund_fmt(float(ef), z))
+            else:
+                ws_sq.write(r, 10, "-", f_txt_ctr[z])
+
+            if oic is not None:
+                oic_f = float(oic)
+                ws_sq.write_number(r, 11, oic_f, f_pct_grn if oic_f >= 0.10 else (f_pct_red if oic_f <= -0.10 else f_pct_neu[z]))
+            else:
+                ws_sq.write(r, 11, "-", f_txt_ctr[z])
+
+            if vx is not None:
+                ws_sq.write(r, 12, f"{float(vx):.1f}x", f_vol[z])
+            else:
+                ws_sq.write(r, 12, "-", f_txt_ctr[z])
+
+            ws_sq.write(r, 13, trig, f_txt_left[z])
+            for ci, txt in ((0, sym), (1, stype), (3, s_at), (4, e_at), (5, dur_txt), (13, trig)):
+                sq_lens[ci] = max(sq_lens.get(ci, 0), len(str(txt)))
+
+    _apply_adaptive_widths(ws_sq, sq_headers, sq_min_w, sq_lens)
+    if sq_rows:
+        ws_sq.autofilter(3, 0, 3 + len(sq_rows), len(sq_headers) - 1)
+
 
     ws3 = wb.add_worksheet("Errors")
     e_headers = ["Category", "Source / Coin", "Error Detail"]
