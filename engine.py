@@ -268,6 +268,260 @@ def consolidate_market_stats(symbol, ref_price, exchanges):
     }
 
 
+
+def _env_float(name, default):
+    try:
+        return float(os.getenv(name, str(default)))
+    except Exception:
+        return float(default)
+
+
+def _squeeze_thresholds():
+    return {
+        "short_day_pct": _env_float("SQUEEZE_SHORT_DAY_PCT", 15.0) / 100.0,
+        "short_vol_x": _env_float("SQUEEZE_SHORT_VOL_X", 2.5),
+        "short_fund": _env_float("SQUEEZE_SHORT_FUND_PCT", -0.03) / 100.0,
+        "short_prem": _env_float("SQUEEZE_SHORT_PREM_PCT", -0.30) / 100.0,
+        "fut_spot_ratio": _env_float("SQUEEZE_FUT_SPOT_RATIO", 5.0),
+        "short_end_drop": _env_float("SQUEEZE_SHORT_END_DROP_PCT", 12.0) / 100.0,
+        "long_day_pct": _env_float("SQUEEZE_LONG_DAY_PCT", -12.0) / 100.0,
+        "long_peak_drop": _env_float("SQUEEZE_LONG_PEAK_DROP_PCT", -15.0) / 100.0,
+        "long_vol_x": _env_float("SQUEEZE_LONG_VOL_X", 2.0),
+        "long_fund": _env_float("SQUEEZE_LONG_FUND_PCT", 0.02) / 100.0,
+        "long_oi_drop": _env_float("SQUEEZE_LONG_OI_DROP_PCT", -10.0) / 100.0,
+        "long_end_bounce": _env_float("SQUEEZE_LONG_END_BOUNCE_PCT", 8.0) / 100.0,
+        "stale_sec": _env_float("SQUEEZE_STALE_HOURS", 6.0) * 3600.0,
+        "history_sec": _env_float("SQUEEZE_HISTORY_DAYS", 14.0) * 86400.0,
+    }
+
+
+def update_squeeze_tracker(store, snapshot, now):
+    """Track live & historical Short Squeezes (pumps) and Long Squeezes (dumps) across 30-min scans."""
+    cfg = _squeeze_thresholds()
+    state = store.get("meta", "squeeze_tracker")
+    if not isinstance(state, dict):
+        state = {"active": {}, "history": []}
+    active = dict(state.get("active") or {})
+    history = list(state.get("history") or [])
+
+    # Build unified live coin map from Watchlist + Top Gainers
+    live = {}
+    for g in (snapshot.get("gainers") or []):
+        sym = str(g.get("coin") or g.get("symbol") or "").upper()
+        p = g.get("price")
+        if not sym or not p or float(p) <= 0:
+            continue
+        prev = live.get(sym)
+        if not prev or (g.get("turnover") or 0) > (prev.get("turnover") or 0):
+            live[sym] = {
+                "symbol": sym, "price": float(p), "day_gain": g.get("day_gain"),
+                "from_peak": None, "funding_rate": g.get("funding_rate"),
+                "prem_pct": g.get("prem_pct"), "oi_usd": g.get("oi_usd"),
+                "oi_chg": None, "spot_vol": None, "fut_vol": None,
+                "vol_x": None, "turnover": g.get("turnover") or 0,
+            }
+    for c in (snapshot.get("coins") or []):
+        sym = str(c.get("symbol") or "").upper()
+        p = c.get("price")
+        if not sym or not p or float(p) <= 0:
+            continue
+        m = c.get("metrics") or {}
+        vx = (m.get("1h") or {}).get("vol_ratio")
+        if vx is None:
+            vx = (m.get("4h") or {}).get("vol_ratio")
+        live[sym] = {
+            "symbol": sym, "price": float(p), "day_gain": c.get("day_gain"),
+            "from_peak": c.get("from_peak"), "funding_rate": c.get("funding_rate"),
+            "prem_pct": c.get("prem_pct"), "oi_usd": c.get("oi_usd"),
+            "oi_chg": c.get("oi_chg"), "spot_vol": c.get("spot_vol"),
+            "fut_vol": c.get("fut_vol"), "vol_x": vx, "turnover": c.get("turnover") or 0,
+        }
+
+    # 1. Update existing active squeezes & check end conditions
+    to_end = []
+    for k, ev in active.items():
+        sym = ev.get("symbol", "")
+        stype = ev.get("type", "SHORT SQUEEZE")
+        c = live.get(sym)
+        start_ep = float(ev.get("start_epoch") or now)
+        last_ext = float(ev.get("last_extreme_epoch") or start_ep)
+        last_seen = float(ev.get("last_seen_epoch") or start_ep)
+        ev["duration_sec"] = max(0, int(now - start_ep))
+
+        if c is None:
+            if (now - last_seen) >= cfg["stale_sec"] * 2:
+                to_end.append((k, "Off radar"))
+            continue
+
+        p = c["price"]
+        fund = c.get("funding_rate")
+        oi = c.get("oi_usd")
+        oi_chg = c.get("oi_chg")
+        vx = c.get("vol_x")
+        ev["current_price"] = p
+        ev["current_fund"] = fund
+        ev["last_seen_epoch"] = now
+        if vx is not None and (ev.get("max_vol_x") is None or float(vx) > float(ev["max_vol_x"])):
+            ev["max_vol_x"] = round(float(vx), 2)
+        if oi and oi > 0:
+            ev["current_oi"] = oi
+            if ev.get("start_oi") and float(ev["start_oi"]) > 0:
+                ev["oi_chg_pct"] = (float(oi) / float(ev["start_oi"])) - 1.0
+        elif oi_chg is not None:
+            ev["oi_chg_pct"] = float(oi_chg)
+
+        sp = float(ev.get("start_price") or p)
+        ext_p = float(ev.get("extreme_price") or p)
+
+        if stype == "SHORT SQUEEZE":
+            if p > ext_p:
+                ext_p = p
+                ev["extreme_price"] = p
+                ev["last_extreme_epoch"] = now
+                last_ext = now
+            if fund is not None and (ev.get("extreme_fund") is None or float(fund) < float(ev["extreme_fund"])):
+                ev["extreme_fund"] = float(fund)
+            ev["move_pct"] = (ext_p / sp - 1.0) if sp > 0 else 0.0
+            pullback = (p / ext_p - 1.0) if ext_p > 0 else 0.0
+            fund_norm = (fund is None) or (float(fund) > -0.0001)
+            if (pullback <= -cfg["short_end_drop"] and (fund_norm or (now - last_ext) >= cfg["stale_sec"])) or ((now - last_ext) >= cfg["stale_sec"] * 2):
+                to_end.append((k, f"Pullback {pullback*100:.1f}%"))
+        else:
+            if p < ext_p:
+                ext_p = p
+                ev["extreme_price"] = p
+                ev["last_extreme_epoch"] = now
+                last_ext = now
+            if fund is not None and (ev.get("extreme_fund") is None or float(fund) > float(ev["extreme_fund"])):
+                ev["extreme_fund"] = float(fund)
+            ev["move_pct"] = (ext_p / sp - 1.0) if sp > 0 else 0.0
+            bounce = (p / ext_p - 1.0) if ext_p > 0 else 0.0
+            oi_calm = (oi_chg is None) or (float(oi_chg) > -0.02)
+            if (bounce >= cfg["long_end_bounce"] and (oi_calm or (now - last_ext) >= cfg["stale_sec"])) or ((now - last_ext) >= cfg["stale_sec"] * 2):
+                to_end.append((k, f"Bounce +{bounce*100:.1f}%"))
+
+    for k, end_reason in to_end:
+        ev = active.pop(k, None)
+        if not ev:
+            continue
+        ev["status"] = "ENDED"
+        ev["end_epoch"] = now
+        ev["end_at"] = stamp(now)
+        ev["end_reason"] = end_reason
+        ev["duration_sec"] = max(0, int(now - float(ev.get("start_epoch") or now)))
+        history.append(ev)
+
+    # 2. Detect newly starting Short & Long Squeezes
+    for sym, c in live.items():
+        p = c["price"]
+        dg = c.get("day_gain")
+        fp = c.get("from_peak")
+        fund = c.get("funding_rate")
+        prem = c.get("prem_pct")
+        oi = c.get("oi_usd")
+        oi_chg = c.get("oi_chg")
+        vx = c.get("vol_x")
+        sv = c.get("spot_vol")
+        fv = c.get("fut_vol")
+        fs_ratio = (float(fv) / float(sv)) if (fv and sv and float(sv) > 0) else None
+
+        # Short Squeeze start check
+        sk = f"{sym}:SHORT"
+        if sk not in active:
+            pump_ok = (dg is not None and float(dg) >= cfg["short_day_pct"]) or (
+                dg is not None and float(dg) >= cfg["short_day_pct"] * 0.6 and vx is not None and float(vx) >= cfg["short_vol_x"]
+            )
+            reasons = []
+            if pump_ok:
+                if dg is not None:
+                    reasons.append(f"Day {float(dg)*100:+.1f}%")
+                if vx is not None and float(vx) >= cfg["short_vol_x"]:
+                    reasons.append(f"Vol {float(vx):.1f}x")
+                fuel = []
+                if fund is not None and float(fund) <= cfg["short_fund"]:
+                    fuel.append(f"Fund {float(fund)*100:+.3f}%")
+                if prem is not None and float(prem) <= cfg["short_prem"]:
+                    fuel.append(f"Prem {float(prem)*100:+.2f}%")
+                if fs_ratio is not None and fs_ratio >= cfg["fut_spot_ratio"]:
+                    fuel.append(f"Fut/Spot {fs_ratio:.1f}x")
+                if fuel:
+                    active[sk] = {
+                        "symbol": sym, "type": "SHORT SQUEEZE", "status": "ACTIVE",
+                        "start_epoch": now, "start_at": stamp(now),
+                        "end_epoch": None, "end_at": None,
+                        "last_extreme_epoch": now, "last_seen_epoch": now,
+                        "duration_sec": 0,
+                        "start_price": p, "extreme_price": p, "current_price": p,
+                        "move_pct": float(dg) if dg is not None else 0.0,
+                        "start_fund": fund, "extreme_fund": fund, "current_fund": fund,
+                        "start_oi": oi, "current_oi": oi,
+                        "oi_chg_pct": float(oi_chg) if oi_chg is not None else None,
+                        "max_vol_x": round(float(vx), 2) if vx is not None else None,
+                        "trigger": ", ".join(reasons + fuel),
+                    }
+
+        # Long Squeeze start check
+        lk = f"{sym}:LONG"
+        if lk not in active:
+            dump_ok = (dg is not None and float(dg) <= cfg["long_day_pct"]) or (
+                fp is not None and float(fp) <= cfg["long_peak_drop"] and vx is not None and float(vx) >= cfg["long_vol_x"]
+            )
+            reasons = []
+            if dump_ok:
+                if dg is not None and float(dg) <= cfg["long_day_pct"]:
+                    reasons.append(f"Day {float(dg)*100:+.1f}%")
+                elif fp is not None:
+                    reasons.append(f"Peak {float(fp)*100:+.1f}%")
+                if vx is not None and float(vx) >= cfg["long_vol_x"]:
+                    reasons.append(f"Vol {float(vx):.1f}x")
+                fuel = []
+                if oi_chg is not None and float(oi_chg) <= cfg["long_oi_drop"]:
+                    fuel.append(f"OI {float(oi_chg)*100:+.1f}%")
+                if fund is not None and float(fund) >= cfg["long_fund"]:
+                    fuel.append(f"Fund {float(fund)*100:+.3f}%")
+                if fs_ratio is not None and fs_ratio >= cfg["fut_spot_ratio"]:
+                    fuel.append(f"Fut/Spot {fs_ratio:.1f}x")
+                if fuel:
+                    active[lk] = {
+                        "symbol": sym, "type": "LONG SQUEEZE", "status": "ACTIVE",
+                        "start_epoch": now, "start_at": stamp(now),
+                        "end_epoch": None, "end_at": None,
+                        "last_extreme_epoch": now, "last_seen_epoch": now,
+                        "duration_sec": 0,
+                        "start_price": p, "extreme_price": p, "current_price": p,
+                        "move_pct": float(dg) if dg is not None else 0.0,
+                        "start_fund": fund, "extreme_fund": fund, "current_fund": fund,
+                        "start_oi": oi, "current_oi": oi,
+                        "oi_chg_pct": float(oi_chg) if oi_chg is not None else None,
+                        "max_vol_x": round(float(vx), 2) if vx is not None else None,
+                        "trigger": ", ".join(reasons + fuel),
+                    }
+
+    # Prune old history
+    cutoff = now - cfg["history_sec"]
+    history = [h for h in history if float(h.get("end_epoch") or h.get("start_epoch") or 0) >= cutoff]
+    history.sort(key=lambda x: float(x.get("end_epoch") or x.get("start_epoch") or 0), reverse=True)
+    history = history[:200]
+
+    new_state = {"active": active, "history": history}
+    store.put("meta", "squeeze_tracker", new_state)
+
+    active_list = sorted(
+        active.values(),
+        key=lambda x: (0 if x.get("type") == "SHORT SQUEEZE" else 1, -abs(float(x.get("move_pct") or 0)), x.get("symbol", "")),
+    )
+    return {
+        "active": active_list,
+        "history": history[:80],
+        "thresholds": {
+            "short_day_pct": round(cfg["short_day_pct"] * 100, 1),
+            "short_fund_pct": round(cfg["short_fund"] * 100, 3),
+            "long_day_pct": round(cfg["long_day_pct"] * 100, 1),
+            "long_oi_drop_pct": round(cfg["long_oi_drop"] * 100, 1),
+        },
+    }
+
+
 def update_rolling_rates(record, now, spot_vol, fut_vol, oi_usd):
     """Maintain compact hourly 24h history on watch record to compute real % change rates."""
     hist = [h for h in (record.get("hist_24h") or []) if isinstance(h, list) and len(h) == 4 and now - h[0] <= 28 * 3600]
@@ -767,6 +1021,10 @@ class Engine:
                                 c["top10_pct"] = t10
                 except Exception:
                     pass
+            try:
+                snapshot["squeezes"] = update_squeeze_tracker(self.store, snapshot, start)
+            except Exception:
+                pass
             snapshot["scan_finished_at"]=snapshot["captured_at"]=stamp()
             snapshot["sources"]["Capture timing"]="Ticker source times are per row; scan start and finish are separate. This is not a simultaneous market snapshot."
             self.save_snapshot(key,snapshot)
