@@ -611,43 +611,44 @@ _CHAIN_LABELS = {
 
 
 def fetch_onchain_macro(_deadline=None):
-    """Lightweight, 100% free macro on-chain metrics (DeFiLlama + Mempool.space). Fails soft."""
+    """Lightweight, 100% free macro on-chain metrics (Mempool.space; heavy DeFiLlama opt-in via DEFILLAMA_BULK_ENABLED=true)."""
     macro = {}
-    # 1. Global Stablecoins MCap & 7d net mint/burn flow (DeFiLlama)
-    try:
-        stables = public_json("https://stablecoins.llama.fi", "/stablecoins",
-                              _deadline=_deadline, _max_bytes=8*1024*1024, includePrices="false")
-        assets = stables.get("peggedAssets") if isinstance(stables, dict) else None
-        if isinstance(assets, list):
-            cur_tot = prev_tot = 0.0
-            for a in assets:
-                cur = num((a.get("circulating") or {}).get("peggedUSD"))
-                prv = num((a.get("circulatingPrevWeek") or {}).get("peggedUSD"))
-                if cur and cur > 0:
-                    cur_tot += cur
-                    if prv and prv > 0:
-                        prev_tot += prv
-            if cur_tot > 0:
-                macro["stable_mcap"] = cur_tot
-                if prev_tot > 0:
-                    macro["stable_7d_chg"] = cur_tot / prev_tot - 1.0
-                    macro["stable_7d_net"] = cur_tot - prev_tot
-    except Exception:
-        pass
-    # 2. Global DEX 24h volume & change (DeFiLlama)
-    try:
-        dexs = public_json("https://api.llama.fi", "/overview/dexs",
-                           _deadline=_deadline, _max_bytes=4*1024*1024,
-                           excludeTotalDataChart="true", excludeTotalDataChartBreakdown="true")
-        if isinstance(dexs, dict):
-            t24 = num(dexs.get("total24h"))
-            c1d = num(dexs.get("change_1d"))
-            if t24 and t24 > 0:
-                macro["dex_vol_24h"] = t24
-            if c1d is not None:
-                macro["dex_vol_1d_chg"] = c1d / 100.0
-    except Exception:
-        pass
+    if os.getenv("DEFILLAMA_BULK_ENABLED", "false").lower() == "true":
+        # 1. Global Stablecoins MCap & 7d net mint/burn flow (DeFiLlama - multi-MB payload)
+        try:
+            stables = public_json("https://stablecoins.llama.fi", "/stablecoins",
+                                  _deadline=_deadline, _max_bytes=8*1024*1024, includePrices="false")
+            assets = stables.get("peggedAssets") if isinstance(stables, dict) else None
+            if isinstance(assets, list):
+                cur_tot = prev_tot = 0.0
+                for a in assets:
+                    cur = num((a.get("circulating") or {}).get("peggedUSD"))
+                    prv = num((a.get("circulatingPrevWeek") or {}).get("peggedUSD"))
+                    if cur and cur > 0:
+                        cur_tot += cur
+                        if prv and prv > 0:
+                            prev_tot += prv
+                if cur_tot > 0:
+                    macro["stable_mcap"] = cur_tot
+                    if prev_tot > 0:
+                        macro["stable_7d_chg"] = cur_tot / prev_tot - 1.0
+                        macro["stable_7d_net"] = cur_tot - prev_tot
+        except Exception:
+            pass
+        # 2. Global DEX 24h volume & change (DeFiLlama - multi-MB payload)
+        try:
+            dexs = public_json("https://api.llama.fi", "/overview/dexs",
+                               _deadline=_deadline, _max_bytes=4*1024*1024,
+                               excludeTotalDataChart="true", excludeTotalDataChartBreakdown="true")
+            if isinstance(dexs, dict):
+                t24 = num(dexs.get("total24h"))
+                c1d = num(dexs.get("change_1d"))
+                if t24 and t24 > 0:
+                    macro["dex_vol_24h"] = t24
+                if c1d is not None:
+                    macro["dex_vol_1d_chg"] = c1d / 100.0
+        except Exception:
+            pass
     # 3. BTC Mempool recommended fee & pending tx count (Mempool.space)
     try:
         fees = public_json("https://mempool.space", "/api/v1/fees/recommended",
@@ -667,7 +668,9 @@ def fetch_onchain_macro(_deadline=None):
 
 
 def fetch_defillama_protocols(_deadline=None):
-    """Map ticker symbol -> {tvl, tvl_7d_chg, fees_24h, chain, protocol} from free DeFiLlama bulk APIs."""
+    """Map ticker symbol -> {tvl, tvl_7d_chg, fees_24h, chain, protocol} from free DeFiLlama bulk APIs (opt-in to save bandwidth)."""
+    if os.getenv("DEFILLAMA_BULK_ENABLED", "false").lower() != "true":
+        return {}
     by_sym, by_name = {}, {}
     try:
         protos = public_json("https://api.llama.fi", "/protocols",
