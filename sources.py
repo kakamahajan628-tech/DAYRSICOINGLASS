@@ -125,6 +125,7 @@ class Exchange:
             instruments = self.get(market,prefix+"/exchangeInfo",**metadata_params)["symbols"]
             prices = {x["symbol"]:x for x in self.get(market,prefix+"/ticker/24hr")}
             fi_map = {}
+            prem_map = {}
             if future:
                 try:
                     for fi in self.get(market, "/fapi/v1/fundingInfo"):
@@ -134,11 +135,20 @@ class Exchange:
                             fi_map[sym_f] = int(hrs)
                 except Exception:
                     pass
+                try:
+                    for pm in self.get(market, "/fapi/v1/premiumIndex"):
+                        sym_p = pm.get("symbol")
+                        if sym_p:
+                            prem_map[sym_p] = pm
+                except Exception:
+                    pass
             for x in instruments:
                 if x.get("quoteAsset") != "USDT" or x.get("status") != "TRADING": continue
                 if future and x.get("contractType") != "PERPETUAL": continue
                 p = prices.get(x["symbol"],{})
+                pm = prem_map.get(x["symbol"],{}) if future else {}
                 add(x["baseAsset"],x["symbol"],p.get("lastPrice"),p.get("quoteVolume"),
+                    funding=pm.get("lastFundingRate") if future else None,
                     funding_interval_h=fi_map.get(x["symbol"], 8) if future else None)
         elif self.name == "Bybit":
             category = "linear" if future else "spot"
@@ -810,8 +820,11 @@ def fetch_top10_holders_pct(chain_id, token_address, _deadline=None):
     return None
 
 
-def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
-    """Fetch price-verified on-chain DEX liquidity, 24h volume & buy/sell txns for one coin."""
+_BAD_DEX_CHAINS = {"robinhood", "hyperliquid", "polymarket"}
+
+
+def fetch_dexscreener_coin(symbol, ref_price=None, mcap=None, _deadline=None):
+    """Fetch price- & mcap-verified on-chain DEX liquidity, 24h volume & buy/sell txns for one coin."""
     try:
         data = public_json("https://api.dexscreener.com", "/latest/dex/search",
                            _deadline=_deadline, _max_bytes=512*1024, q=symbol)
@@ -819,6 +832,8 @@ def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
         if not isinstance(pairs, list):
             return None
         sym_u = symbol.upper()
+        mcap_f = num(mcap)
+        max_valid_liq = (mcap_f * 0.85) if (mcap_f and mcap_f > 0) else None
         seen = set()
         total_liq = total_vol = 0.0
         buys = sells = 0
@@ -826,15 +841,20 @@ def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
         top_chain = top_dex = top_chain_raw = token_address = None
         matched = 0
         for p in pairs:
+            ch_check = str(p.get("chainId") or "").lower()
+            if ch_check in _BAD_DEX_CHAINS:
+                continue
             base_sym = str((p.get("baseToken") or {}).get("symbol") or "").strip().upper()
             if base_sym != sym_u:
                 continue
             p_usd = num(p.get("priceUsd"))
             if ref_price and ref_price > 0:
-                if not p_usd or p_usd <= 0 or abs(p_usd - ref_price) / ref_price > 0.25:
+                if not p_usd or p_usd <= 0 or abs(p_usd - ref_price) / ref_price > 0.15:
                     continue
             liq = num((p.get("liquidity") or {}).get("usd")) or 0.0
             if liq < 1000:
+                continue
+            if max_valid_liq and liq > max_valid_liq:
                 continue
             pid = (str(p.get("chainId") or ""), str(p.get("pairAddress") or ""))
             if pid in seen:
@@ -874,9 +894,10 @@ def fetch_dexscreener_coin(symbol, ref_price=None, _deadline=None):
         return None
 
 
-def fetch_onchain_bundle(symbols, prices_map=None, _deadline=None):
+def fetch_onchain_bundle(symbols, prices_map=None, mcap_map=None, _deadline=None):
     """Fetch bounded, fail-soft on-chain snapshot (macro + DeFiLlama TVL/Fees + DexScreener pools)."""
     prices_map = prices_map or {}
+    mcap_map = mcap_map or {}
     sub_deadline = min(_deadline, time.monotonic() + 45) if _deadline else (time.monotonic() + 45)
     macro = fetch_onchain_macro(_deadline=sub_deadline)
     protos = fetch_defillama_protocols(_deadline=sub_deadline)
@@ -886,7 +907,7 @@ def fetch_onchain_bundle(symbols, prices_map=None, _deadline=None):
     def one(sym):
         if time.monotonic() >= sub_deadline:
             return sym, None
-        res = fetch_dexscreener_coin(sym, prices_map.get(sym), _deadline=sub_deadline)
+        res = fetch_dexscreener_coin(sym, prices_map.get(sym), mcap=mcap_map.get(sym), _deadline=sub_deadline)
         if res and res.get("top_chain_raw") and res.get("token_address") and time.monotonic() < sub_deadline:
             t10 = fetch_top10_holders_pct(res["top_chain_raw"], res["token_address"], _deadline=sub_deadline)
             if t10 is not None:
