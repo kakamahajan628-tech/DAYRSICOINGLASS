@@ -960,11 +960,14 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         pp_open = pp.get("open_positions") or []
         pp_closed = pp.get("closed_trades") or []
         pp_blocked = pp.get("blocked_signals") or []
-        ks_txt = "LOCKED (2 SL)" if pp.get("kill_switch_active") else "ACTIVE"
+        ks_txt = f"LOCKED ({pp.get('kill_switch_reason') or 'Shield'})" if pp.get("kill_switch_active") else "ACTIVE"
+        exp_txt = f"${pp['expectancy']:+.2f}/tr" if pp.get("expectancy") is not None else "-"
+        dd_txt = f"{float(pp.get('max_drawdown_pct') or 0):.1f}%"
+        verd_txt = str(pp.get("deploy_verdict") or "TESTING")
         setup_sheet(
             ws_pp,
-            "PAPER TRADES — SHORT WATCH AUTO-LOGGER (ANTI-MAGMA SHIELD)",
-            f"Time: {sched}   |   Equity: ${pp_eq:.2f} / ${pp_sc:.0f} ({pp_pnl:+.2f} / {pp_pnl_pct:+.1f}%)   |   Win Rate: {pp_wr} ({pp.get('wins',0)}W/{pp.get('losses',0)}L)   |   Open: {len(pp_open)}/{(pp.get('config') or {}).get('max_open',2)}   |   Shield: {ks_txt}",
+            "PAPER TRADES — QUANT SHIELD ENGINE (FREQTRADE + JESSE + OCTOBOT)",
+            f"Time: {sched}   |   Equity: ${pp_eq:.2f} / ${pp_sc:.0f} ({pp_pnl:+.2f} / {pp_pnl_pct:+.1f}%)   |   WR: {pp_wr} · Exp: {exp_txt} · MaxDD: {dd_txt}   |   Shield: {ks_txt}   |   Verdict: {verd_txt}",
             pp_headers,
         )
         pp_lens = {}
