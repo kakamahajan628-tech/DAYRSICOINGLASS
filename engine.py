@@ -657,6 +657,7 @@ def update_rolling_rates(record, now, spot_vol, fut_vol, oi_usd):
 
 
 
+
 def _paper_config():
     def _f(name, default):
         try:
@@ -666,14 +667,24 @@ def _paper_config():
     return {
         "enabled": os.getenv("PAPER_ENABLED", "true").lower() == "true",
         "start_capital": _f("PAPER_START_CAPITAL", 115.0),     # ~₹10,000
-        "margin_usd": _f("PAPER_MARGIN_USD", 15.0),            # ~₹1,300 per trade
-        "leverage": _f("PAPER_LEVERAGE", 3.0),                 # 3x Isolated ($45 notional)
+        "margin_usd": _f("PAPER_MARGIN_USD", 15.0),            # max margin per trade (~₹1,300)
+        "leverage": _f("PAPER_LEVERAGE", 3.0),                 # 3x Isolated ($45 max notional)
+        "risk_usd": _f("PAPER_RISK_USD", 2.70),                # Jesse fixed-$ max risk/trade (~2.35%)
         "max_open": int(_f("PAPER_MAX_OPEN", 2)),              # max 2 concurrent shorts
-        "sl_pct": _f("PAPER_SL_PCT", 0.06),                    # +6% hard SL (-$2.70 max loss)
-        "tp1_pct": _f("PAPER_TP1_PCT", 0.08),                  # -8% TP1 (close 50%, move SL -> BE)
-        "tp2_pct": _f("PAPER_TP2_PCT", 0.16),                  # -16% TP2 (close remaining 50%)
+        "sl_pct": _f("PAPER_SL_PCT", 0.06),                    # fallback SL if ATR missing
+        "sl_min_pct": _f("PAPER_SL_MIN_PCT", 0.045),           # Jesse ATR SL floor (4.5%)
+        "sl_max_pct": _f("PAPER_SL_MAX_PCT", 0.09),            # Jesse ATR SL cap (9.0%)
+        "atr_mult": _f("PAPER_ATR_MULT", 2.2),                 # 2.2x 1H ATR
+        "tp1_pct": _f("PAPER_TP1_PCT", 0.08),                  # -8% TP1 (close 50% + SL -> BE)
+        "trail_trigger_pct": _f("PAPER_TRAIL_TRIG", 0.12),     # OctoBot: at -12% lock +6% profit SL
+        "trail_lock_pct": _f("PAPER_TRAIL_LOCK", 0.06),
+        "tp2_pct": _f("PAPER_TP2_PCT", 0.16),                  # -16% TP2 (full close)
+        "roi_24h_pct": _f("PAPER_ROI_24H", 0.03),              # Freqtrade time-decay ROI: 24h -> +3%
+        "roi_48h_pct": _f("PAPER_ROI_48H", 0.005),             # Freqtrade time-decay ROI: 48h -> +0.5%
         "fee_pct": _f("PAPER_FEE_PCT", 0.0005),                # 0.05% taker fee per side
-        "daily_max_sl": int(_f("PAPER_DAILY_MAX_SL", 2)),      # 2 SLs/day -> 24h Kill-Switch
+        "daily_max_sl": int(_f("PAPER_DAILY_MAX_SL", 2)),      # Freqtrade StoplossGuard: 2 SL/day -> 24h lock
+        "max_dd_lock": _f("PAPER_MAX_DD_LOCK", 0.12),          # Freqtrade MaxDrawdownProtection: 12% DD -> 48h lock
+        "pair_max_losses": int(_f("PAPER_PAIR_MAX_LOSS", 2)),  # Freqtrade LowProfitPairs: 2 losses -> 72h blacklist
         "cooldown_sec": int(_f("PAPER_COOLDOWN_HOURS", 12) * 3600),
         "min_fut_vol": _f("PAPER_MIN_FUT_VOL", 5000000.0),     # $5M min futures volume
         "max_btc_pump": _f("PAPER_MAX_BTC_PUMP", 0.03),        # pause shorts if BTC 24h >= +3%
@@ -686,33 +697,44 @@ def _ist_date_str(epoch):
 
 
 def update_paper_trader(store, snapshot, now):
-    """Virtual ₹10K ($115) Paper Trading Auto-Logger for SHORT WATCH with 5 Anti-MAGMA Shields."""
+    """Virtual ₹10K ($115) Quant Paper Engine: Anti-MAGMA + Freqtrade Protections + Jesse ATR/Metrics + OctoBot Trailing."""
+    import math
     cfg = _paper_config()
     if not cfg["enabled"]:
         return {"enabled": False}
 
     state = store.get("meta", "paper_trader")
-    if not isinstance(state, dict) or state.get("version") != 1:
+    if not isinstance(state, dict) or state.get("version") not in (1, 2):
         state = {
-            "version": 1,
+            "version": 2,
             "started_at": stamp(now),
             "start_capital": cfg["start_capital"],
             "free_balance": cfg["start_capital"],
+            "peak_equity": cfg["start_capital"],
+            "max_drawdown_pct": 0.0,
             "realized_pnl": 0.0,
             "open": {},
             "closed": [],
             "cooldown": {},
+            "pair_blacklist": {},
             "daily_sl": {},
             "kill_switch_until": 0.0,
+            "kill_switch_reason": None,
         }
+    state["version"] = 2
 
     open_pos = dict(state.get("open") or {})
     closed = list(state.get("closed") or [])
     cooldown = dict(state.get("cooldown") or {})
+    pair_bl = dict(state.get("pair_blacklist") or {})
     daily_sl = dict(state.get("daily_sl") or {})
     free_bal = float(state.get("free_balance", cfg["start_capital"]))
     realized = float(state.get("realized_pnl", 0.0))
+    start_cap = float(state.get("start_capital", cfg["start_capital"]))
+    peak_eq = float(state.get("peak_equity", start_cap))
+    max_dd = float(state.get("max_drawdown_pct", 0.0))
     ks_until = float(state.get("kill_switch_until") or 0.0)
+    ks_reason = state.get("kill_switch_reason")
     today_ist = _ist_date_str(now)
 
     # Build live price & coin maps
@@ -729,13 +751,11 @@ def update_paper_trader(store, snapshot, now):
         if sym and sym not in price_map and g.get("price") and float(g["price"]) > 0:
             price_map[sym] = float(g["price"])
 
-    # Active short squeezes set
     sq_active_short = set()
     for ev in ((snapshot.get("squeezes") or {}).get("active") or []):
         if ev.get("type") == "SHORT SQUEEZE" and ev.get("status") in ("ACTIVE", "PRE-SQUEEZE"):
             sq_active_short.add(str(ev.get("symbol") or "").upper())
 
-    # BTC 24h change check from macro/sources
     btc_chg = None
     macro = (snapshot.get("sources") or {}).get("Macro") or {}
     if isinstance(macro, dict) and macro.get("btc_chg") is not None:
@@ -744,14 +764,15 @@ def update_paper_trader(store, snapshot, now):
         except Exception:
             btc_chg = None
 
-    # 1. Update open positions (check SL, TP1 -> Breakeven, TP2)
+    # 1. Update open positions (Hard SL -> TP2 -> OctoBot Trail Lock -> TP1 BE -> Freqtrade Time-Decay ROI)
     to_close = []
     for sym, pos in list(open_pos.items()):
         cur_p = price_map.get(sym)
         if not cur_p or cur_p <= 0:
             continue
         pos["current_price"] = cur_p
-        pos["duration_sec"] = max(0, int(now - float(pos.get("open_epoch") or now)))
+        dur_sec = max(0, int(now - float(pos.get("open_epoch") or now)))
+        pos["duration_sec"] = dur_sec
         entry = float(pos["entry_price"])
         sl = float(pos["sl_price"])
         tp1 = float(pos["tp1_price"])
@@ -759,9 +780,10 @@ def update_paper_trader(store, snapshot, now):
         rem_notional = float(pos["remaining_notional"])
         rem_margin = float(pos["remaining_margin"])
         tp1_hit = bool(pos.get("tp1_hit"))
+        trail_locked = bool(pos.get("trail_locked"))
+        short_move = (entry - cur_p) / entry  # positive when price drops
 
-        # Short PnL: profit when price drops below entry
-        # Check Hard SL first (conservative)
+        # A. Stop-Loss check (Hard SL / Breakeven SL / OctoBot Trail Lock SL)
         if cur_p >= sl:
             exit_p = sl
             gross = rem_notional * ((entry - exit_p) / entry)
@@ -769,16 +791,18 @@ def update_paper_trader(store, snapshot, now):
             net = gross - fee
             realized += net
             free_bal += max(0.0, rem_margin + net)
-            reason = "BREAKEVEN SL" if tp1_hit else "HARD SL (+6%)"
+            if trail_locked:
+                reason = f"TRAIL LOCK (+{cfg['trail_lock_pct']*100:.0f}%)"
+            elif tp1_hit:
+                reason = "BREAKEVEN SL"
+            else:
+                sl_p_show = float(pos.get("sl_pct") or cfg["sl_pct"]) * 100
+                reason = f"HARD SL (+{sl_p_show:.1f}%)"
             total_net = float(pos.get("partial_pnl") or 0.0) + net
-            to_close.append((sym, exit_p, reason, total_net))
-            if not tp1_hit:
-                daily_sl[today_ist] = int(daily_sl.get(today_ist) or 0) + 1
-                if daily_sl[today_ist] >= cfg["daily_max_sl"]:
-                    ks_until = now + 86400
+            to_close.append((sym, exit_p, reason, total_net, (not tp1_hit and not trail_locked)))
             continue
 
-        # Check TP2 (full close)
+        # B. TP2 full target
         if cur_p <= tp2:
             exit_p = tp2
             gross = rem_notional * ((entry - exit_p) / entry)
@@ -787,10 +811,10 @@ def update_paper_trader(store, snapshot, now):
             realized += net
             free_bal += max(0.0, rem_margin + net)
             total_net = float(pos.get("partial_pnl") or 0.0) + net
-            to_close.append((sym, exit_p, "TP2 HIT (-16%)", total_net))
+            to_close.append((sym, exit_p, f"TP2 HIT (-{cfg['tp2_pct']*100:.0f}%)", total_net, False))
             continue
 
-        # Check TP1 (50% partial close + SL moved to Breakeven!)
+        # C. TP1 partial close (50%) + move SL to Breakeven
         if (not tp1_hit) and cur_p <= tp1:
             half_notional = rem_notional * 0.5
             half_margin = rem_margin * 0.5
@@ -803,15 +827,35 @@ def update_paper_trader(store, snapshot, now):
             pos["remaining_margin"] = rem_margin - half_margin
             pos["partial_pnl"] = float(pos.get("partial_pnl") or 0.0) + net
             pos["tp1_hit"] = True
-            pos["sl_price"] = entry  # Risk-free breakeven!
+            tp1_hit = True
+            pos["sl_price"] = entry
             pos["status"] = "TP1 HIT · BE"
+            rem_notional = pos["remaining_notional"]
+            rem_margin = pos["remaining_margin"]
 
-        # Compute live unrealized PnL on remaining notional
-        unrl = float(pos["remaining_notional"]) * ((entry - cur_p) / entry) - (float(pos["remaining_notional"]) * cfg["fee_pct"])
+        # D. OctoBot Stepped Profit-Locking Trail: at -12% drop, lock +6% profit SL on runner
+        if tp1_hit and (not trail_locked) and short_move >= cfg["trail_trigger_pct"]:
+            pos["trail_locked"] = True
+            pos["sl_price"] = entry * (1.0 - cfg["trail_lock_pct"])
+            pos["status"] = f"TRAIL LOCK +{cfg['trail_lock_pct']*100:.0f}%"
+
+        # E. Freqtrade Time-Decay Minimal ROI (avoid stagnant multi-day shorts)
+        if (not tp1_hit) and ((dur_sec >= 48 * 3600 and short_move >= cfg["roi_48h_pct"]) or (dur_sec >= 24 * 3600 and short_move >= cfg["roi_24h_pct"])):
+            gross = rem_notional * short_move
+            fee = rem_notional * cfg["fee_pct"]
+            net = gross - fee
+            realized += net
+            free_bal += max(0.0, rem_margin + net)
+            total_net = float(pos.get("partial_pnl") or 0.0) + net
+            tag_h = "48h" if dur_sec >= 48 * 3600 else "24h"
+            to_close.append((sym, cur_p, f"TIME ROI {tag_h} (+{short_move*100:.1f}%)", total_net, False))
+            continue
+
+        unrl = float(pos["remaining_notional"]) * short_move - (float(pos["remaining_notional"]) * cfg["fee_pct"])
         pos["unrealized_pnl"] = round(unrl, 3)
         pos["pnl_pct"] = round(((float(pos.get("partial_pnl") or 0.0) + unrl) / float(pos["initial_margin"])), 4)
 
-    for sym, exit_p, reason, total_net in to_close:
+    for sym, exit_p, reason, total_net, is_hard_sl in to_close:
         pos = open_pos.pop(sym, None)
         if not pos:
             continue
@@ -826,14 +870,40 @@ def update_paper_trader(store, snapshot, now):
         closed.append(pos)
         cooldown[sym] = now + cfg["cooldown_sec"]
 
-    # 2. Evaluate new SHORT WATCH candidates through the 5 Anti-MAGMA Shields
+        if is_hard_sl:
+            daily_sl[today_ist] = int(daily_sl.get(today_ist) or 0) + 1
+            if daily_sl[today_ist] >= cfg["daily_max_sl"]:
+                ks_until = max(ks_until, now + 86400)
+                ks_reason = f"StoplossGuard ({daily_sl[today_ist]} SLs today)"
+
+        # Freqtrade LowProfitPairs: blacklist coin for 72h if >= 2 losses in last 72h
+        recent_losses = sum(1 for t in closed if t.get("symbol") == sym and float(t.get("net_pnl") or 0) < -0.05 and (now - float(t.get("close_epoch") or 0)) <= 72 * 3600)
+        if recent_losses >= cfg["pair_max_losses"]:
+            pair_bl[sym] = now + 72 * 3600
+
+    # Check Freqtrade MaxDrawdownProtection BEFORE opening new trades
+    locked_m = sum(float(p["remaining_margin"]) for p in open_pos.values())
+    unrl_tot = sum(float(p.get("unrealized_pnl") or 0.0) for p in open_pos.values())
+    cur_equity = free_bal + locked_m + unrl_tot
+    if cur_equity > peak_eq:
+        peak_eq = cur_equity
+    cur_dd = ((peak_eq - cur_equity) / peak_eq) if peak_eq > 0 else 0.0
+    if cur_dd > max_dd:
+        max_dd = cur_dd
+    if cur_dd >= cfg["max_dd_lock"] and now >= ks_until:
+        ks_until = now + 48 * 3600
+        ks_reason = f"MaxDrawdown ({cur_dd*100:.1f}% >= {cfg['max_dd_lock']*100:.0f}%)"
+
+    # 2. Evaluate new SHORT WATCH candidates through 5 Anti-MAGMA + Freqtrade + Jesse ATR shields
     blocked = []
     ks_active = now < ks_until
+    if not ks_active:
+        ks_reason = None
+
     for c in (snapshot.get("coins") or []):
         sym = str(c.get("symbol") or "").upper()
         if not sym or sym in open_pos:
             continue
-        # Classify setup matching Watchlist SHORT WATCH logic
         m = c.get("metrics") or {}
         r1h = (m.get("1h") or {}).get("rsi")
         r1d = (m.get("1d") or {}).get("rsi")
@@ -841,10 +911,8 @@ def update_paper_trader(store, snapshot, now):
         m1d = (m.get("1d") or {}).get("mfi")
         m1w = (m.get("1w") or {}).get("mfi")
         is_sw = bool((r1d is not None and float(r1d) >= 70) or (r1w is not None and float(r1w) >= 70) or (m1d is not None and float(m1d) >= 75) or (m1w is not None and float(m1w) >= 75))
-        # Must actually be in Watchlist SHORT WATCH bucket (high TF overheated)
         if not is_sw:
             continue
-        # Check same priority bucket as reports.py (SHORT WATCH has cooling 1H/4H or below peak)
         p = c.get("price")
         if not p or float(p) <= 0:
             continue
@@ -852,7 +920,9 @@ def update_paper_trader(store, snapshot, now):
 
         reasons = []
         if ks_active:
-            reasons.append("Daily Kill-Switch active (2 SLs hit)")
+            reasons.append(f"Kill-Switch: {ks_reason or 'Active'}")
+        if pair_bl.get(sym, 0) > now:
+            reasons.append("LowProfitPair Blacklisted (72h)")
         if btc_chg is not None and btc_chg >= cfg["max_btc_pump"]:
             reasons.append(f"BTC pumping ({btc_chg*100:+.1f}%)")
         if sym in sq_active_short:
@@ -883,16 +953,27 @@ def update_paper_trader(store, snapshot, now):
             reasons.append("12h Cooldown active")
         if len(open_pos) >= cfg["max_open"]:
             reasons.append(f"Max {cfg['max_open']} open trades reached")
-        if free_bal < cfg["margin_usd"]:
+
+        # Jesse Volatility-Adaptive ATR SL + Fixed-$ Risk Sizing
+        atr1h = (m.get("1h") or {}).get("atr_pct")
+        if atr1h is not None and float(atr1h) > 0:
+            sl_pct = max(cfg["sl_min_pct"], min(cfg["sl_max_pct"], float(atr1h) * cfg["atr_mult"]))
+            sl_src = f"ATR {sl_pct*100:.1f}%"
+        else:
+            sl_pct = cfg["sl_pct"]
+            sl_src = f"Fixed {sl_pct*100:.1f}%"
+        max_notional = cfg["margin_usd"] * cfg["leverage"]
+        notional = min(max_notional, cfg["risk_usd"] / sl_pct)
+        margin = round(notional / cfg["leverage"], 2)
+        notional = round(margin * cfg["leverage"], 2)
+
+        if free_bal < margin:
             reasons.append("Insufficient free virtual margin")
 
         if reasons:
             blocked.append({"symbol": sym, "price": p, "reasons": " · ".join(reasons[:2])})
             continue
 
-        # PASSED ALL 5 ANTI-MAGMA SHIELDS -> Open Virtual Short!
-        margin = cfg["margin_usd"]
-        notional = margin * cfg["leverage"]
         open_fee = notional * cfg["fee_pct"]
         free_bal -= margin
         realized -= open_fee
@@ -905,7 +986,8 @@ def update_paper_trader(store, snapshot, now):
             "duration_sec": 0,
             "entry_price": p,
             "current_price": p,
-            "sl_price": p * (1.0 + cfg["sl_pct"]),
+            "sl_price": p * (1.0 + sl_pct),
+            "sl_pct": round(sl_pct, 4),
             "tp1_price": p * (1.0 - cfg["tp1_pct"]),
             "tp2_price": p * (1.0 - cfg["tp2_pct"]),
             "initial_margin": margin,
@@ -914,14 +996,15 @@ def update_paper_trader(store, snapshot, now):
             "remaining_notional": notional,
             "leverage": cfg["leverage"],
             "tp1_hit": False,
+            "trail_locked": False,
             "partial_pnl": -open_fee,
             "unrealized_pnl": 0.0,
             "pnl_pct": round(-open_fee / margin, 4),
-            "entry_note": f"RSI 1H {r1h:.0f} · Peak {fp*100:.1f}%" if (r1h is not None and fp is not None) else "SHORT WATCH Passed",
+            "entry_note": f"{sl_src} SL · RSI1H {r1h:.0f} · Peak {fp*100:.1f}%" if (r1h is not None and fp is not None) else f"{sl_src} SL",
         }
 
-    # Prune old cooldowns & daily_sl keys
     cooldown = {k: v for k, v in cooldown.items() if v > now}
+    pair_bl = {k: v for k, v in pair_bl.items() if v > now}
     daily_sl = {k: v for k, v in daily_sl.items() if k >= today_ist}
     closed.sort(key=lambda x: float(x.get("close_epoch") or 0), reverse=True)
     closed = closed[:100]
@@ -929,9 +1012,11 @@ def update_paper_trader(store, snapshot, now):
     locked_margin = sum(float(p["remaining_margin"]) for p in open_pos.values())
     unrealized = sum(float(p.get("unrealized_pnl") or 0.0) for p in open_pos.values())
     equity = free_bal + locked_margin + unrealized
-    start_cap = float(state.get("start_capital", cfg["start_capital"]))
+    if equity > peak_eq:
+        peak_eq = equity
     tot_pnl = equity - start_cap
 
+    # Jesse Institutional Quant Metrics
     wins = [t for t in closed if float(t.get("net_pnl") or 0) > 0.05]
     losses = [t for t in closed if float(t.get("net_pnl") or 0) < -0.05]
     bes = [t for t in closed if -0.05 <= float(t.get("net_pnl") or 0) <= 0.05]
@@ -939,18 +1024,43 @@ def update_paper_trader(store, snapshot, now):
     gross_loss = abs(sum(float(t["net_pnl"]) for t in losses))
     pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (round(gross_win, 2) if gross_win > 0 else None)
     wr = round(len(wins) / len(closed) * 100, 1) if closed else None
+    avg_win = round(gross_win / len(wins), 2) if wins else 0.0
+    avg_loss = round(gross_loss / len(losses), 2) if losses else 0.0
+    expectancy = round(((len(wins) / len(closed)) * avg_win) - ((len(losses) / len(closed)) * avg_loss), 2) if closed else None
+
+    # Trade-level Sharpe (per-trade return mean / std * sqrt(N))
+    sharpe = None
+    if len(closed) >= 3:
+        rets = [float(t.get("net_pnl") or 0) / start_cap for t in closed]
+        mean_r = sum(rets) / len(rets)
+        var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
+        std_r = math.sqrt(var_r)
+        if std_r > 0:
+            sharpe = round((mean_r / std_r) * math.sqrt(len(rets)), 2)
+
+    # 1-Week Go-Live Readiness Verdict
+    if len(closed) < 10:
+        verdict = f"TESTING ({len(closed)}/10 trades)"
+    elif tot_pnl > 0 and (wr is not None and wr >= 45.0) and (max_dd < 0.10) and (expectancy is not None and expectancy > 0):
+        verdict = "READY TO DEPLOY ₹10K"
+    else:
+        verdict = "DO NOT DEPLOY — TUNE FIRST"
 
     new_state = {
-        "version": 1,
+        "version": 2,
         "started_at": state.get("started_at") or stamp(now),
         "start_capital": start_cap,
         "free_balance": round(free_bal, 4),
+        "peak_equity": round(peak_eq, 4),
+        "max_drawdown_pct": round(max_dd, 4),
         "realized_pnl": round(realized, 4),
         "open": open_pos,
         "closed": closed,
         "cooldown": cooldown,
+        "pair_blacklist": pair_bl,
         "daily_sl": daily_sl,
         "kill_switch_until": ks_until,
+        "kill_switch_reason": ks_reason,
     }
     store.put("meta", "paper_trader", new_state)
 
@@ -959,6 +1069,7 @@ def update_paper_trader(store, snapshot, now):
         "started_at": new_state["started_at"],
         "start_capital": start_cap,
         "equity": round(equity, 2),
+        "peak_equity": round(peak_eq, 2),
         "free_balance": round(free_bal, 2),
         "realized_pnl": round(realized, 2),
         "unrealized_pnl": round(unrealized, 2),
@@ -968,8 +1079,16 @@ def update_paper_trader(store, snapshot, now):
         "wins": len(wins),
         "losses": len(losses),
         "breakevens": len(bes),
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "expectancy": expectancy,
+        "sharpe": sharpe,
+        "max_drawdown_pct": round(max_dd * 100, 2),
         "profit_factor": pf,
+        "deploy_verdict": verdict,
+        "blacklisted_coins": sorted(pair_bl.keys()),
         "kill_switch_active": now < ks_until,
+        "kill_switch_reason": ks_reason,
         "kill_switch_until": stamp(ks_until) if now < ks_until else None,
         "daily_sl_count": int(daily_sl.get(today_ist) or 0),
         "config": cfg,
