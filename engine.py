@@ -323,6 +323,15 @@ def update_squeeze_tracker(store, snapshot, now):
     active = dict(state.get("active") or {})
     history = list(state.get("history") or [])
 
+    venue_fund = {}
+    for er in (snapshot.get("exchange_rows") or []):
+        if er.get("market") != "futures":
+            continue
+        esym = str(er.get("symbol") or er.get("coin") or "").upper()
+        efr = er.get("funding_rate")
+        if esym and efr is not None and esym not in venue_fund:
+            venue_fund[esym] = float(efr)
+
     live = {}
     for g in (snapshot.get("gainers") or []):
         sym = str(g.get("coin") or g.get("symbol") or "").upper()
@@ -333,7 +342,7 @@ def update_squeeze_tracker(store, snapshot, now):
         if not prev or (g.get("turnover") or 0) > (prev.get("turnover") or 0):
             live[sym] = {
                 "symbol": sym, "price": float(p), "day_gain": g.get("day_gain"),
-                "from_peak": None, "funding_rate": g.get("funding_rate"),
+                "from_peak": None, "funding_rate": g.get("funding_rate") if g.get("funding_rate") is not None else venue_fund.get(sym),
                 "funding_interval_h": g.get("funding_interval_h"),
                 "prem_pct": g.get("prem_pct"), "oi_usd": g.get("oi_usd"),
                 "oi_chg": None, "spot_vol": None, "fut_vol": None,
@@ -353,7 +362,7 @@ def update_squeeze_tracker(store, snapshot, now):
             tb = (m.get("4h") or {}).get("taker_buy_pct")
         live[sym] = {
             "symbol": sym, "price": float(p), "day_gain": c.get("day_gain"),
-            "from_peak": c.get("from_peak"), "funding_rate": c.get("funding_rate"),
+            "from_peak": c.get("from_peak"), "funding_rate": c.get("funding_rate") if c.get("funding_rate") is not None else venue_fund.get(sym),
             "funding_interval_h": c.get("funding_interval_h"),
             "prem_pct": c.get("prem_pct"), "oi_usd": c.get("oi_usd"),
             "oi_chg": c.get("oi_chg"), "spot_vol": c.get("spot_vol"),
@@ -464,7 +473,10 @@ def update_squeeze_tracker(store, snapshot, now):
             elif p <= ext_p and not taker_buying:
                 ev["status"] = "ACTIVE"
 
-            if (bounce >= cfg["long_end_bounce"] and (oi_calm or (now - last_ext) >= cfg["stale_sec"])) or ((now - last_ext) >= cfg["stale_sec"] * 2):
+            # Prune stale legacy LONG SQUEEZE false positives (old COOLED coins not actually dumping today)
+            if dg is not None and float(dg) > -0.03 and oi_calm and ev["move_pct"] > -0.08:
+                to_end.append((k, "Stale dump cleared", True))
+            elif (bounce >= cfg["long_end_bounce"] and (oi_calm or (now - last_ext) >= cfg["stale_sec"])) or ((now - last_ext) >= cfg["stale_sec"] * 2):
                 to_end.append((k, f"Bounce +{bounce*100:.1f}%", False))
 
     for k, end_reason, drop_only in to_end:
@@ -518,7 +530,7 @@ def update_squeeze_tracker(store, snapshot, now):
                     "start_epoch": now, "start_at": stamp(now), "end_epoch": None, "end_at": None,
                     "last_extreme_epoch": now, "last_seen_epoch": now, "duration_sec": 0,
                     "start_price": p, "extreme_price": p, "current_price": p,
-                    "move_pct": float(dg) if dg is not None else 0.0,
+                    "move_pct": 0.0,
                     "start_fund": fund, "extreme_fund": fund, "current_fund": fund,
                     "fund_interval_h": int(fi_h) if fi_h else None,
                     "start_oi": oi, "peak_oi": oi, "current_oi": oi,
@@ -550,7 +562,7 @@ def update_squeeze_tracker(store, snapshot, now):
         lk = f"{sym}:LONG"
         if lk not in active:
             dump_ok = (dg is not None and float(dg) <= cfg["long_day_pct"]) or (
-                fp is not None and float(fp) <= cfg["long_peak_drop"] and vx is not None and float(vx) >= cfg["long_vol_x"]
+                dg is not None and float(dg) <= -0.07 and fp is not None and float(fp) <= cfg["long_peak_drop"] and vx is not None and float(vx) >= cfg["long_vol_x"]
             )
             fuel = []
             if oi_chg is not None and float(oi_chg) <= cfg["long_oi_drop"]:
@@ -571,7 +583,7 @@ def update_squeeze_tracker(store, snapshot, now):
                     "start_epoch": now, "start_at": stamp(now), "end_epoch": None, "end_at": None,
                     "last_extreme_epoch": now, "last_seen_epoch": now, "duration_sec": 0,
                     "start_price": p, "extreme_price": p, "current_price": p,
-                    "move_pct": float(dg) if dg is not None else 0.0,
+                    "move_pct": 0.0,
                     "start_fund": fund, "extreme_fund": fund, "current_fund": fund,
                     "fund_interval_h": int(fi_h) if fi_h else None,
                     "start_oi": oi, "peak_oi": oi, "current_oi": oi,
@@ -643,6 +655,328 @@ def update_rolling_rates(record, now, spot_vol, fut_vol, oi_usd):
     record["hist_24h"] = hist[-26:]
     return spot_chg, fut_chg, oi_chg
 
+
+
+def _paper_config():
+    def _f(name, default):
+        try:
+            return float(os.getenv(name, str(default)))
+        except Exception:
+            return float(default)
+    return {
+        "enabled": os.getenv("PAPER_ENABLED", "true").lower() == "true",
+        "start_capital": _f("PAPER_START_CAPITAL", 115.0),     # ~₹10,000
+        "margin_usd": _f("PAPER_MARGIN_USD", 15.0),            # ~₹1,300 per trade
+        "leverage": _f("PAPER_LEVERAGE", 3.0),                 # 3x Isolated ($45 notional)
+        "max_open": int(_f("PAPER_MAX_OPEN", 2)),              # max 2 concurrent shorts
+        "sl_pct": _f("PAPER_SL_PCT", 0.06),                    # +6% hard SL (-$2.70 max loss)
+        "tp1_pct": _f("PAPER_TP1_PCT", 0.08),                  # -8% TP1 (close 50%, move SL -> BE)
+        "tp2_pct": _f("PAPER_TP2_PCT", 0.16),                  # -16% TP2 (close remaining 50%)
+        "fee_pct": _f("PAPER_FEE_PCT", 0.0005),                # 0.05% taker fee per side
+        "daily_max_sl": int(_f("PAPER_DAILY_MAX_SL", 2)),      # 2 SLs/day -> 24h Kill-Switch
+        "cooldown_sec": int(_f("PAPER_COOLDOWN_HOURS", 12) * 3600),
+        "min_fut_vol": _f("PAPER_MIN_FUT_VOL", 5000000.0),     # $5M min futures volume
+        "max_btc_pump": _f("PAPER_MAX_BTC_PUMP", 0.03),        # pause shorts if BTC 24h >= +3%
+    }
+
+
+def _ist_date_str(epoch):
+    from datetime import datetime, timezone, timedelta
+    return datetime.fromtimestamp(float(epoch), tz=timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+
+
+def update_paper_trader(store, snapshot, now):
+    """Virtual ₹10K ($115) Paper Trading Auto-Logger for SHORT WATCH with 5 Anti-MAGMA Shields."""
+    cfg = _paper_config()
+    if not cfg["enabled"]:
+        return {"enabled": False}
+
+    state = store.get("meta", "paper_trader")
+    if not isinstance(state, dict) or state.get("version") != 1:
+        state = {
+            "version": 1,
+            "started_at": stamp(now),
+            "start_capital": cfg["start_capital"],
+            "free_balance": cfg["start_capital"],
+            "realized_pnl": 0.0,
+            "open": {},
+            "closed": [],
+            "cooldown": {},
+            "daily_sl": {},
+            "kill_switch_until": 0.0,
+        }
+
+    open_pos = dict(state.get("open") or {})
+    closed = list(state.get("closed") or [])
+    cooldown = dict(state.get("cooldown") or {})
+    daily_sl = dict(state.get("daily_sl") or {})
+    free_bal = float(state.get("free_balance", cfg["start_capital"]))
+    realized = float(state.get("realized_pnl", 0.0))
+    ks_until = float(state.get("kill_switch_until") or 0.0)
+    today_ist = _ist_date_str(now)
+
+    # Build live price & coin maps
+    coin_map = {}
+    price_map = {}
+    for c in (snapshot.get("coins") or []):
+        sym = str(c.get("symbol") or "").upper()
+        if sym:
+            coin_map[sym] = c
+            if c.get("price") and float(c["price"]) > 0:
+                price_map[sym] = float(c["price"])
+    for g in (snapshot.get("gainers") or []):
+        sym = str(g.get("coin") or g.get("symbol") or "").upper()
+        if sym and sym not in price_map and g.get("price") and float(g["price"]) > 0:
+            price_map[sym] = float(g["price"])
+
+    # Active short squeezes set
+    sq_active_short = set()
+    for ev in ((snapshot.get("squeezes") or {}).get("active") or []):
+        if ev.get("type") == "SHORT SQUEEZE" and ev.get("status") in ("ACTIVE", "PRE-SQUEEZE"):
+            sq_active_short.add(str(ev.get("symbol") or "").upper())
+
+    # BTC 24h change check from macro/sources
+    btc_chg = None
+    macro = (snapshot.get("sources") or {}).get("Macro") or {}
+    if isinstance(macro, dict) and macro.get("btc_chg") is not None:
+        try:
+            btc_chg = float(macro["btc_chg"])
+        except Exception:
+            btc_chg = None
+
+    # 1. Update open positions (check SL, TP1 -> Breakeven, TP2)
+    to_close = []
+    for sym, pos in list(open_pos.items()):
+        cur_p = price_map.get(sym)
+        if not cur_p or cur_p <= 0:
+            continue
+        pos["current_price"] = cur_p
+        pos["duration_sec"] = max(0, int(now - float(pos.get("open_epoch") or now)))
+        entry = float(pos["entry_price"])
+        sl = float(pos["sl_price"])
+        tp1 = float(pos["tp1_price"])
+        tp2 = float(pos["tp2_price"])
+        rem_notional = float(pos["remaining_notional"])
+        rem_margin = float(pos["remaining_margin"])
+        tp1_hit = bool(pos.get("tp1_hit"))
+
+        # Short PnL: profit when price drops below entry
+        # Check Hard SL first (conservative)
+        if cur_p >= sl:
+            exit_p = sl
+            gross = rem_notional * ((entry - exit_p) / entry)
+            fee = rem_notional * cfg["fee_pct"]
+            net = gross - fee
+            realized += net
+            free_bal += max(0.0, rem_margin + net)
+            reason = "BREAKEVEN SL" if tp1_hit else "HARD SL (+6%)"
+            total_net = float(pos.get("partial_pnl") or 0.0) + net
+            to_close.append((sym, exit_p, reason, total_net))
+            if not tp1_hit:
+                daily_sl[today_ist] = int(daily_sl.get(today_ist) or 0) + 1
+                if daily_sl[today_ist] >= cfg["daily_max_sl"]:
+                    ks_until = now + 86400
+            continue
+
+        # Check TP2 (full close)
+        if cur_p <= tp2:
+            exit_p = tp2
+            gross = rem_notional * ((entry - exit_p) / entry)
+            fee = rem_notional * cfg["fee_pct"]
+            net = gross - fee
+            realized += net
+            free_bal += max(0.0, rem_margin + net)
+            total_net = float(pos.get("partial_pnl") or 0.0) + net
+            to_close.append((sym, exit_p, "TP2 HIT (-16%)", total_net))
+            continue
+
+        # Check TP1 (50% partial close + SL moved to Breakeven!)
+        if (not tp1_hit) and cur_p <= tp1:
+            half_notional = rem_notional * 0.5
+            half_margin = rem_margin * 0.5
+            gross = half_notional * ((entry - tp1) / entry)
+            fee = half_notional * cfg["fee_pct"]
+            net = gross - fee
+            realized += net
+            free_bal += max(0.0, half_margin + net)
+            pos["remaining_notional"] = rem_notional - half_notional
+            pos["remaining_margin"] = rem_margin - half_margin
+            pos["partial_pnl"] = float(pos.get("partial_pnl") or 0.0) + net
+            pos["tp1_hit"] = True
+            pos["sl_price"] = entry  # Risk-free breakeven!
+            pos["status"] = "TP1 HIT · BE"
+
+        # Compute live unrealized PnL on remaining notional
+        unrl = float(pos["remaining_notional"]) * ((entry - cur_p) / entry) - (float(pos["remaining_notional"]) * cfg["fee_pct"])
+        pos["unrealized_pnl"] = round(unrl, 3)
+        pos["pnl_pct"] = round(((float(pos.get("partial_pnl") or 0.0) + unrl) / float(pos["initial_margin"])), 4)
+
+    for sym, exit_p, reason, total_net in to_close:
+        pos = open_pos.pop(sym, None)
+        if not pos:
+            continue
+        pos["status"] = "CLOSED"
+        pos["exit_price"] = exit_p
+        pos["close_epoch"] = now
+        pos["closed_at"] = stamp(now)
+        pos["close_reason"] = reason
+        pos["net_pnl"] = round(total_net, 3)
+        pos["pnl_pct"] = round(total_net / float(pos["initial_margin"]), 4)
+        pos["duration_sec"] = max(0, int(now - float(pos.get("open_epoch") or now)))
+        closed.append(pos)
+        cooldown[sym] = now + cfg["cooldown_sec"]
+
+    # 2. Evaluate new SHORT WATCH candidates through the 5 Anti-MAGMA Shields
+    blocked = []
+    ks_active = now < ks_until
+    for c in (snapshot.get("coins") or []):
+        sym = str(c.get("symbol") or "").upper()
+        if not sym or sym in open_pos:
+            continue
+        # Classify setup matching Watchlist SHORT WATCH logic
+        m = c.get("metrics") or {}
+        r1h = (m.get("1h") or {}).get("rsi")
+        r1d = (m.get("1d") or {}).get("rsi")
+        r1w = (m.get("1w") or {}).get("rsi")
+        m1d = (m.get("1d") or {}).get("mfi")
+        m1w = (m.get("1w") or {}).get("mfi")
+        is_sw = bool((r1d is not None and float(r1d) >= 70) or (r1w is not None and float(r1w) >= 70) or (m1d is not None and float(m1d) >= 75) or (m1w is not None and float(m1w) >= 75))
+        # Must actually be in Watchlist SHORT WATCH bucket (high TF overheated)
+        if not is_sw:
+            continue
+        # Check same priority bucket as reports.py (SHORT WATCH has cooling 1H/4H or below peak)
+        p = c.get("price")
+        if not p or float(p) <= 0:
+            continue
+        p = float(p)
+
+        reasons = []
+        if ks_active:
+            reasons.append("Daily Kill-Switch active (2 SLs hit)")
+        if btc_chg is not None and btc_chg >= cfg["max_btc_pump"]:
+            reasons.append(f"BTC pumping ({btc_chg*100:+.1f}%)")
+        if sym in sq_active_short:
+            reasons.append("Active Short Squeeze (Anti-MAGMA)")
+        fund = c.get("funding_rate")
+        if fund is not None and float(fund) <= -0.0005:
+            reasons.append(f"Neg Funding ({float(fund)*100:+.3f}%)")
+        prem = c.get("prem_pct")
+        if prem is not None and float(prem) <= -0.005:
+            reasons.append(f"Neg Premium ({float(prem)*100:+.2f}%)")
+        oi_usd, mcap = c.get("oi_usd"), c.get("mcap")
+        if oi_usd and mcap and float(mcap) > 0 and (float(oi_usd) / float(mcap)) > 0.45:
+            reasons.append(f"High OI/MCap ({float(oi_usd)/float(mcap)*100:.0f}%)")
+        if r1h is not None and float(r1h) >= 68:
+            reasons.append(f"1H RSI still hot ({float(r1h):.1f})")
+        fp = c.get("from_peak")
+        if fp is None or float(fp) > -0.03:
+            reasons.append(f"At peak ({(float(fp)*100 if fp is not None else 0):+.1f}%, no exhaustion)")
+        elif float(fp) < -0.15:
+            reasons.append(f"Already dumped ({float(fp)*100:.1f}% from peak)")
+        t10 = c.get("top10_pct")
+        if t10 is not None and float(t10) >= 0.70:
+            reasons.append(f"Whale Top10 ({float(t10)*100:.0f}%)")
+        fvol = c.get("fut_vol")
+        if not fvol or float(fvol) < cfg["min_fut_vol"]:
+            reasons.append("No/thin Futures Vol (<$5M)")
+        if cooldown.get(sym, 0) > now:
+            reasons.append("12h Cooldown active")
+        if len(open_pos) >= cfg["max_open"]:
+            reasons.append(f"Max {cfg['max_open']} open trades reached")
+        if free_bal < cfg["margin_usd"]:
+            reasons.append("Insufficient free virtual margin")
+
+        if reasons:
+            blocked.append({"symbol": sym, "price": p, "reasons": " · ".join(reasons[:2])})
+            continue
+
+        # PASSED ALL 5 ANTI-MAGMA SHIELDS -> Open Virtual Short!
+        margin = cfg["margin_usd"]
+        notional = margin * cfg["leverage"]
+        open_fee = notional * cfg["fee_pct"]
+        free_bal -= margin
+        realized -= open_fee
+        open_pos[sym] = {
+            "symbol": sym,
+            "side": "SHORT",
+            "status": "OPEN",
+            "open_epoch": now,
+            "opened_at": stamp(now),
+            "duration_sec": 0,
+            "entry_price": p,
+            "current_price": p,
+            "sl_price": p * (1.0 + cfg["sl_pct"]),
+            "tp1_price": p * (1.0 - cfg["tp1_pct"]),
+            "tp2_price": p * (1.0 - cfg["tp2_pct"]),
+            "initial_margin": margin,
+            "remaining_margin": margin,
+            "initial_notional": notional,
+            "remaining_notional": notional,
+            "leverage": cfg["leverage"],
+            "tp1_hit": False,
+            "partial_pnl": -open_fee,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": round(-open_fee / margin, 4),
+            "entry_note": f"RSI 1H {r1h:.0f} · Peak {fp*100:.1f}%" if (r1h is not None and fp is not None) else "SHORT WATCH Passed",
+        }
+
+    # Prune old cooldowns & daily_sl keys
+    cooldown = {k: v for k, v in cooldown.items() if v > now}
+    daily_sl = {k: v for k, v in daily_sl.items() if k >= today_ist}
+    closed.sort(key=lambda x: float(x.get("close_epoch") or 0), reverse=True)
+    closed = closed[:100]
+
+    locked_margin = sum(float(p["remaining_margin"]) for p in open_pos.values())
+    unrealized = sum(float(p.get("unrealized_pnl") or 0.0) for p in open_pos.values())
+    equity = free_bal + locked_margin + unrealized
+    start_cap = float(state.get("start_capital", cfg["start_capital"]))
+    tot_pnl = equity - start_cap
+
+    wins = [t for t in closed if float(t.get("net_pnl") or 0) > 0.05]
+    losses = [t for t in closed if float(t.get("net_pnl") or 0) < -0.05]
+    bes = [t for t in closed if -0.05 <= float(t.get("net_pnl") or 0) <= 0.05]
+    gross_win = sum(float(t["net_pnl"]) for t in wins)
+    gross_loss = abs(sum(float(t["net_pnl"]) for t in losses))
+    pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (round(gross_win, 2) if gross_win > 0 else None)
+    wr = round(len(wins) / len(closed) * 100, 1) if closed else None
+
+    new_state = {
+        "version": 1,
+        "started_at": state.get("started_at") or stamp(now),
+        "start_capital": start_cap,
+        "free_balance": round(free_bal, 4),
+        "realized_pnl": round(realized, 4),
+        "open": open_pos,
+        "closed": closed,
+        "cooldown": cooldown,
+        "daily_sl": daily_sl,
+        "kill_switch_until": ks_until,
+    }
+    store.put("meta", "paper_trader", new_state)
+
+    return {
+        "enabled": True,
+        "started_at": new_state["started_at"],
+        "start_capital": start_cap,
+        "equity": round(equity, 2),
+        "free_balance": round(free_bal, 2),
+        "realized_pnl": round(realized, 2),
+        "unrealized_pnl": round(unrealized, 2),
+        "total_pnl": round(tot_pnl, 2),
+        "total_pnl_pct": round(tot_pnl / start_cap, 4) if start_cap > 0 else 0.0,
+        "win_rate": wr,
+        "wins": len(wins),
+        "losses": len(losses),
+        "breakevens": len(bes),
+        "profit_factor": pf,
+        "kill_switch_active": now < ks_until,
+        "kill_switch_until": stamp(ks_until) if now < ks_until else None,
+        "daily_sl_count": int(daily_sl.get(today_ist) or 0),
+        "config": cfg,
+        "open_positions": list(open_pos.values()),
+        "closed_trades": closed,
+        "blocked_signals": blocked[:25],
+    }
 
 class Engine:
     def __init__(self, store, telegram=None, browser=None, market_loader=markets):
@@ -1103,12 +1437,13 @@ class Engine:
                     oc_ttl = int(os.getenv("ONCHAIN_CACHE_SECONDS", "10800"))
                     oc_data = self._onchain_cache or self.store.get("meta", "onchain_cache")
                     watch_prices = {c["symbol"]: _consensus_price(c["symbol"], exchanges, c.get("price")) for c in snapshot["coins"] if c.get("symbol")}
+                    watch_mcaps = {c["symbol"]: c.get("mcap") for c in snapshot["coins"] if c.get("symbol") and c.get("mcap")}
                     cached_coins = (oc_data or {}).get("coins") or {}
                     missing_n = sum(1 for s in watch_prices if s not in cached_coins)
                     needs_holders = bool(cached_coins) and not any("top10_pct" in v for v in cached_coins.values())
                     stale = (not oc_data) or (start - float(oc_data.get("epoch") or 0) >= oc_ttl) or (missing_n > 5) or needs_holders
                     if stale and time.monotonic() < self.deadline - 15:
-                        fresh_oc = fetch_onchain_bundle(list(watch_prices), watch_prices, _deadline=self.deadline - 10)
+                        fresh_oc = fetch_onchain_bundle(list(watch_prices), watch_prices, mcap_map=watch_mcaps, _deadline=self.deadline - 10)
                         if fresh_oc and (fresh_oc.get("macro") or fresh_oc.get("coins")):
                             oc_data = fresh_oc
                             self._onchain_cache = oc_data
@@ -1124,6 +1459,10 @@ class Engine:
                     pass
             try:
                 snapshot["squeezes"] = update_squeeze_tracker(self.store, snapshot, start)
+            except Exception:
+                pass
+            try:
+                snapshot["paper"] = update_paper_trader(self.store, snapshot, start)
             except Exception:
                 pass
             snapshot["scan_finished_at"]=snapshot["captured_at"]=stamp()
