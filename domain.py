@@ -89,6 +89,24 @@ def mfi(candles, length=14):
     return (100.0 if positive else None) if not negative else 100 - 100 / (1 + positive / negative)
 
 
+
+
+def atr_pct(candles, length=14):
+    """Wilder 14-period Normalized ATR (ATR / close) inspired by Jesse NATR."""
+    if len(candles) <= length:
+        return None
+    trs = []
+    for i in range(1, len(candles)):
+        h, l, pc = candles[i]["h"], candles[i]["l"], candles[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    if len(trs) < length:
+        return None
+    atr = sum(trs[:length]) / length
+    for tr in trs[length:]:
+        atr = (atr * (length - 1) + tr) / length
+    close = candles[-1]["c"]
+    return round(atr / close, 5) if close and close > 0 else None
+
 def indicators(candles, frame, now, live=None):
     if live is None:
         live = os.getenv("LIVE_CANDLE_RSI", "true").lower() == "true"
@@ -138,7 +156,7 @@ def indicators(candles, frame, now, live=None):
         if tot_v > 0:
             taker_buy_pct = round(min(1.0, max(0.0, tot_tb / tot_v)), 4)
     return {"rsi": rsi(closes), "previous_rsi": rsi(closes[:-1]), "mfi": mfi(rows),
-            "vol_ratio": vol_ratio, "taker_buy_pct": taker_buy_pct,
+            "vol_ratio": vol_ratio, "taker_buy_pct": taker_buy_pct, "atr_pct": atr_pct(rows),
             "bar_open": rows[-1]["t"], "bar_close": rows[-1]["t"] + seconds,
             "close": rows[-1]["c"], "high": rows[-1]["h"], "low": rows[-1]["l"],
             "volume_base": rows[-1]["v"], "history_bars": len(rows), "live": live, "candles": rows[-8:]}
