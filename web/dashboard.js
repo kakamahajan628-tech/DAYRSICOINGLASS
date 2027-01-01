@@ -1,7 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 
-let snapshot = { coins: [], gainers: [], onchain: {}, squeezes: {}, sources: {} };
+let snapshot = { coins: [], gainers: [], onchain: {}, squeezes: {}, paper: {}, sources: {} };
 let historyCache = {};
 let activeTab = "watchlist";
 let setupFilter = "ALL";
@@ -393,6 +393,99 @@ function renderGainers() {
     card.onclick = () => openDrawer(g.coin);
     mob.append(card);
   });
+}
+
+
+function renderPaper() {
+  const pp = snapshot.paper || {};
+  const openPos = pp.open_positions || [];
+  const closed = pp.closed_trades || [];
+  const blocked = pp.blocked_signals || [];
+  const cfg = pp.config || {};
+  $("cnt-pp").textContent = String(openPos.length);
+  const bpp = $("b-pp");
+  if (bpp) bpp.textContent = openPos.length ? String(openPos.length) : "";
+
+  const eq = pp.equity != null ? Number(pp.equity) : 115;
+  const sc = pp.start_capital != null ? Number(pp.start_capital) : 115;
+  const pnl = pp.total_pnl != null ? Number(pp.total_pnl) : 0;
+  const pnlp = pp.total_pnl_pct != null ? Number(pp.total_pnl_pct) * 100 : 0;
+  $("pp-k-eq").textContent = `$${eq.toFixed(2)}`;
+  $("pp-k-cap").textContent = `Start $${sc.toFixed(0)} · ${cfg.leverage || 3}x Iso`;
+  const pnlEl = $("pp-k-pnl");
+  pnlEl.textContent = `${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)}`;
+  pnlEl.className = `kpi-val num ${pnl > 0.05 ? "c-grn" : pnl < -0.05 ? "c-red" : ""}`;
+  $("pp-k-pnlp").textContent = `${pnlp >= 0 ? "+" : ""}${pnlp.toFixed(1)}% (Realized ${pp.realized_pnl != null ? (pp.realized_pnl >= 0 ? "+" : "") + "$" + Number(pp.realized_pnl).toFixed(2) : "$0.00"})`;
+  $("pp-k-wr").textContent = pp.win_rate != null ? `${Number(pp.win_rate).toFixed(1)}%` : "-";
+  $("pp-k-wl").textContent = `${pp.wins || 0}W · ${pp.losses || 0}L · PF ${pp.profit_factor != null ? pp.profit_factor : "-"}`;
+  const shEl = $("pp-k-sh");
+  shEl.textContent = pp.kill_switch_active ? "LOCKED" : "ACTIVE";
+  shEl.className = `kpi-val num ${pp.kill_switch_active ? "c-red" : "c-grn"}`;
+  $("pp-k-open").textContent = `Open ${openPos.length}/${cfg.max_open || 2} · Daily SL ${pp.daily_sl_count || 0}/${cfg.daily_max_sl || 2}`;
+
+  // Open positions
+  const ob = $("pp-open-body");
+  ob.textContent = "";
+  $("pp-open-empty").classList.toggle("hidden", openPos.length > 0);
+  for (const p of openPos) {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    tr.onclick = () => openDrawer(p.symbol);
+    const totalP = Number(p.unrealized_pnl || 0) + Number(p.partial_pnl || 0);
+    const pCls = totalP > 0.05 ? "c-grn" : totalP < -0.05 ? "c-red" : "";
+    const stCls = String(p.status || "").includes("TP1") ? "badge b-grn" : "badge b-amb";
+    const cells = [
+      el("strong", "", p.symbol),
+      el("span", stCls, p.status || "OPEN"),
+      fmtPrice(p.entry_price),
+      fmtPrice(p.current_price),
+      fmtPrice(p.sl_price),
+      `${fmtPrice(p.tp1_price)} / ${fmtPrice(p.tp2_price)}`,
+      `$${Number(p.initial_margin || 15).toFixed(0)} (${p.leverage || 3}x)`,
+      el("span", `num ${pCls}`, `${totalP >= 0 ? "+" : ""}$${totalP.toFixed(2)} (${(Number(p.pnl_pct || 0) * 100).toFixed(1)}%)`),
+      fmtDur(p.duration_sec),
+      p.entry_note || "-",
+    ];
+    for (const c of cells) { const td = document.createElement("td"); if (c instanceof Node) td.append(c); else td.textContent = c; tr.append(td); }
+    ob.append(tr);
+  }
+
+  // Blocked signals
+  const bb = $("pp-blk-body");
+  bb.textContent = "";
+  $("pp-blk-empty").classList.toggle("hidden", blocked.length > 0);
+  for (const b of blocked) {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    tr.onclick = () => openDrawer(b.symbol);
+    const cells = [el("strong", "", b.symbol), fmtPrice(b.price), el("span", "c-amb", b.reasons || "-")];
+    for (const c of cells) { const td = document.createElement("td"); if (c instanceof Node) td.append(c); else td.textContent = c; tr.append(td); }
+    bb.append(tr);
+  }
+
+  // Closed trades
+  const cb = $("pp-cls-body");
+  cb.textContent = "";
+  $("pp-cls-empty").classList.toggle("hidden", closed.length > 0);
+  for (const t of closed) {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    tr.onclick = () => openDrawer(t.symbol);
+    const np = Number(t.net_pnl || 0);
+    const pCls = np > 0.05 ? "c-grn" : np < -0.05 ? "c-red" : "";
+    const cells = [
+      el("strong", "", t.symbol),
+      fmtShortIst(t.opened_at),
+      fmtShortIst(t.closed_at),
+      fmtPrice(t.entry_price),
+      fmtPrice(t.exit_price),
+      fmtDur(t.duration_sec),
+      el("span", `num ${pCls}`, `${np >= 0 ? "+" : ""}$${np.toFixed(2)} (${(Number(t.pnl_pct || 0) * 100).toFixed(1)}%)`),
+      t.close_reason || "-",
+    ];
+    for (const c of cells) { const td = document.createElement("td"); if (c instanceof Node) td.append(c); else td.textContent = c; tr.append(td); }
+    cb.append(tr);
+  }
 }
 
 function renderSqueezes() {
@@ -815,6 +908,8 @@ async function refresh() {
     renderWatchlist();
     renderGainers();
     renderSqueezes();
+  renderPaper();
+    renderPaper();
     renderHealth(health);
     populateCoinSelect();
     if (activeTab === "chart") loadMainHistory();
@@ -827,7 +922,7 @@ async function refresh() {
 function switchTab(tab) {
   activeTab = tab;
   document.querySelectorAll(".tab, .bnav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  for (const t of ["watchlist", "gainers", "squeezes", "chart", "health"]) {
+  for (const t of ["watchlist", "gainers", "squeezes", "paper", "chart", "health"]) {
     $("view-" + t).classList.toggle("hidden", t !== tab);
   }
   $("filter-bar").classList.toggle("hidden", tab !== "watchlist" && tab !== "gainers" && tab !== "squeezes");
