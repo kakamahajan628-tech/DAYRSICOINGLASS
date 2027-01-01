@@ -417,7 +417,9 @@ function renderPaper() {
   pnlEl.className = `kpi-val num ${pnl > 0.05 ? "c-grn" : pnl < -0.05 ? "c-red" : ""}`;
   $("pp-k-pnlp").textContent = `${pnlp >= 0 ? "+" : ""}${pnlp.toFixed(1)}% (Realized ${pp.realized_pnl != null ? (pp.realized_pnl >= 0 ? "+" : "") + "$" + Number(pp.realized_pnl).toFixed(2) : "$0.00"})`;
   $("pp-k-wr").textContent = pp.win_rate != null ? `${Number(pp.win_rate).toFixed(1)}%` : "-";
-  $("pp-k-wl").textContent = `${pp.wins || 0}W · ${pp.losses || 0}L · PF ${pp.profit_factor != null ? pp.profit_factor : "-"}`;
+  $("pp-k-wl").textContent = `${pp.wins || 0}W·${pp.losses || 0}L · Exp ${pp.expectancy != null ? (pp.expectancy >= 0 ? "+" : "") + "$" + pp.expectancy : "-"} · DD ${pp.max_drawdown_pct != null ? pp.max_drawdown_pct + "%" : "0%"}`;
+  const vb = $("pp-verdict-bar");
+  if (vb) vb.textContent = `Verdict: ${pp.deploy_verdict || "TESTING"} · Sharpe ${pp.sharpe != null ? pp.sharpe : "-"} · Blacklisted: ${(pp.blacklisted_coins || []).length ? pp.blacklisted_coins.join(", ") : "None"}`;
   const shEl = $("pp-k-sh");
   shEl.textContent = pp.kill_switch_active ? "LOCKED" : "ACTIVE";
   shEl.className = `kpi-val num ${pp.kill_switch_active ? "c-red" : "c-grn"}`;
