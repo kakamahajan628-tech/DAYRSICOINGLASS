@@ -690,17 +690,29 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     oc_banner = _fmt_onchain_banner(onchain)
     oc_covered = sum(1 for _, _, _, _, _, c in enriched if oc_coins.get(c.get("symbol", "")))
 
-    oc_headers = [
-        "Coin", "Setup", "Price", "Chain / DEX", "DEX Liq", "DEX Vol 24h",
-        "Buys / Sells", "Buy %", "Liq / OI", "Protocol TVL", "TVL 7d %",
-        "MCap / TVL", "Fees 24h", "Signal",
-    ]
-    oc_min_w = [9.5, 13, 10, 18, 10, 11, 13, 8, 8.5, 11, 9, 10, 10, 14]
+    has_tvl_data = any(
+        (oc_coins.get(c.get("symbol", "")) or {}).get("tvl") is not None
+        or (oc_coins.get(c.get("symbol", "")) or {}).get("fees_24h") is not None
+        for _, _, _, _, _, c in enriched
+    )
+    if has_tvl_data:
+        oc_headers = [
+            "Coin", "Setup", "Price", "Chain / DEX", "DEX Liq", "DEX Vol 24h",
+            "Buys / Sells", "Buy %", "Liq / OI", "Protocol TVL", "TVL 7d %",
+            "MCap / TVL", "Fees 24h", "Signal",
+        ]
+        oc_min_w = [9.5, 13, 10, 18, 10, 11, 13, 8, 8.5, 11, 9, 10, 10, 14]
+    else:
+        oc_headers = [
+            "Coin", "Setup", "Price", "Chain / DEX", "DEX Liq", "DEX Vol 24h",
+            "Buys / Sells", "Buy %", "Liq / OI", "Signal",
+        ]
+        oc_min_w = [9.5, 13, 10, 18, 10, 11, 13, 8, 8.5, 14]
     oc_lens = {}
     ws_oc = wb.add_worksheet("On-Chain")
     setup_sheet(
         ws_oc,
-        "ON-CHAIN ANALYTICS — DEX LIQUIDITY, FLOW & TVL",
+        "ON-CHAIN ANALYTICS — DEX LIQUIDITY & FLOW" if not has_tvl_data else "ON-CHAIN ANALYTICS — DEX LIQUIDITY, FLOW & TVL",
         f"Time: {sched}{oc_banner}   |   Covered: {oc_covered}/{len(enriched)}",
         oc_headers,
     )
@@ -754,27 +766,27 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
         else:
             ws_oc.write(r, 8, "-", f_txt_ctr[z])
 
-        ws_oc.write(r, 9, tvl_txt, f_vol[z])
-
-        if tvl7 is not None:
-            ws_oc.write_number(r, 10, float(tvl7), pct_fmt(tvl7, z))
-        else:
-            ws_oc.write(r, 10, "-", f_txt_ctr[z])
-
-        if mcap_tvl is not None:
-            mt_txt = f"{mcap_tvl:.1f}x"
-            mt_fmt = f_txt_amb if mcap_tvl >= 5.0 else (f_txt_grn if mcap_tvl <= 1.5 else f_txt_ctr[z])
-            ws_oc.write(r, 11, mt_txt, mt_fmt)
-        else:
-            ws_oc.write(r, 11, "-", f_txt_ctr[z])
-
-        ws_oc.write(r, 12, fees_txt, f_vol[z])
-
         sig_fmt = f_txt_red if sig_kind == "red" else (f_txt_grn if sig_kind == "grn" else (f_txt_cool if sig_kind == "cool" else f_txt_ctr[z]))
-        ws_oc.write(r, 13, sig_txt, sig_fmt)
-
-        for ci, txt in ((0, sym), (1, tag), (3, cd_txt), (4, liq_txt), (5, dvol_txt), (6, bs_txt), (9, tvl_txt), (12, fees_txt), (13, sig_txt)):
-            oc_lens[ci] = max(oc_lens.get(ci, 0), len(str(txt)))
+        if has_tvl_data:
+            ws_oc.write(r, 9, tvl_txt, f_vol[z])
+            if tvl7 is not None:
+                ws_oc.write_number(r, 10, float(tvl7), pct_fmt(tvl7, z))
+            else:
+                ws_oc.write(r, 10, "-", f_txt_ctr[z])
+            if mcap_tvl is not None:
+                mt_txt = f"{mcap_tvl:.1f}x"
+                mt_fmt = f_txt_amb if mcap_tvl >= 5.0 else (f_txt_grn if mcap_tvl <= 1.5 else f_txt_ctr[z])
+                ws_oc.write(r, 11, mt_txt, mt_fmt)
+            else:
+                ws_oc.write(r, 11, "-", f_txt_ctr[z])
+            ws_oc.write(r, 12, fees_txt, f_vol[z])
+            ws_oc.write(r, 13, sig_txt, sig_fmt)
+            for ci, txt in ((0, sym), (1, tag), (3, cd_txt), (4, liq_txt), (5, dvol_txt), (6, bs_txt), (9, tvl_txt), (12, fees_txt), (13, sig_txt)):
+                oc_lens[ci] = max(oc_lens.get(ci, 0), len(str(txt)))
+        else:
+            ws_oc.write(r, 9, sig_txt, sig_fmt)
+            for ci, txt in ((0, sym), (1, tag), (3, cd_txt), (4, liq_txt), (5, dvol_txt), (6, bs_txt), (9, sig_txt)):
+                oc_lens[ci] = max(oc_lens.get(ci, 0), len(str(txt)))
 
     _apply_adaptive_widths(ws_oc, oc_headers, oc_min_w, oc_lens)
     if enriched:
@@ -927,6 +939,95 @@ def make_report(file, snapshot, schedule=None, history=None, weekly=None, bars=N
     if sq_rows:
         ws_sq.autofilter(3, 0, 3 + len(sq_rows), len(sq_headers) - 1)
 
+
+
+    # =====================================================================
+    # TAB 5: PAPER TRADES (VIRTUAL ₹10K / $115 ANTI-MAGMA AUTO-LOGGER)
+    # =====================================================================
+    pp = snapshot.get("paper") or {}
+    if pp.get("enabled"):
+        ws_pp = wb.add_worksheet("Paper Trades")
+        pp_headers = [
+            "Coin", "Side", "Status", "Opened (IST)", "Closed (IST)", "Duration",
+            "Entry", "Current / Exit", "SL", "TP1 / TP2", "Margin", "Net PnL $", "PnL %", "Shield / Exit Note",
+        ]
+        pp_min_w = [10, 8, 15, 14, 14, 9, 11, 12, 11, 18, 9, 11, 9, 36]
+        pp_eq = float(pp.get("equity") or pp.get("start_capital") or 115.0)
+        pp_sc = float(pp.get("start_capital") or 115.0)
+        pp_pnl = float(pp.get("total_pnl") or 0.0)
+        pp_pnl_pct = float(pp.get("total_pnl_pct") or 0.0) * 100.0
+        pp_wr = f"{pp['win_rate']:.1f}%" if pp.get("win_rate") is not None else "-"
+        pp_open = pp.get("open_positions") or []
+        pp_closed = pp.get("closed_trades") or []
+        pp_blocked = pp.get("blocked_signals") or []
+        ks_txt = "LOCKED (2 SL)" if pp.get("kill_switch_active") else "ACTIVE"
+        setup_sheet(
+            ws_pp,
+            "PAPER TRADES — SHORT WATCH AUTO-LOGGER (ANTI-MAGMA SHIELD)",
+            f"Time: {sched}   |   Equity: ${pp_eq:.2f} / ${pp_sc:.0f} ({pp_pnl:+.2f} / {pp_pnl_pct:+.1f}%)   |   Win Rate: {pp_wr} ({pp.get('wins',0)}W/{pp.get('losses',0)}L)   |   Open: {len(pp_open)}/{(pp.get('config') or {}).get('max_open',2)}   |   Shield: {ks_txt}",
+            pp_headers,
+        )
+        pp_lens = {}
+        row_i = 4
+        if not pp_open and not pp_closed and not pp_blocked:
+            ws_pp.set_row(row_i, 22)
+            ws_pp.write(row_i, 0, "-", f_txt_ctr[0])
+            ws_pp.write(row_i, 1, "Waiting for SHORT WATCH signal that passes all 5 Anti-MAGMA filters.", f_txt_left[0])
+        else:
+            all_pp = [("OPEN", x) for x in pp_open] + [("CLOSED", x) for x in pp_closed] + [("BLOCKED", x) for x in pp_blocked]
+            for idx, (kind, item) in enumerate(all_pp):
+                r = 4 + idx
+                z = idx % 2
+                ws_pp.set_row(r, 20)
+                sym = str(item.get("symbol") or "?")
+                if kind == "BLOCKED":
+                    note = str(item.get("reasons") or "-")
+                    ws_pp.write(r, 0, sym, f_coin[z])
+                    ws_pp.write(r, 1, "SHORT", f_txt_cool)
+                    ws_pp.write(r, 2, "SHIELD BLOCKED", f_txt_amb)
+                    ws_pp.write(r, 3, "-", f_txt_ctr[z])
+                    ws_pp.write(r, 4, "-", f_txt_ctr[z])
+                    ws_pp.write(r, 5, "-", f_txt_ctr[z])
+                    write_price(ws_pp, r, 6, item.get("price"), z)
+                    for ci in range(7, 13):
+                        ws_pp.write(r, ci, "-", f_txt_ctr[z])
+                    ws_pp.write(r, 13, note, f_txt_left[z])
+                    pp_lens[0] = max(pp_lens.get(0, 0), len(sym))
+                    pp_lens[13] = max(pp_lens.get(13, 0), len(note))
+                    continue
+
+                is_open = kind == "OPEN"
+                st = str(item.get("status") or ("OPEN" if is_open else "CLOSED"))
+                st_fmt = f_txt_grn if "TP1" in st else (f_txt_amb if is_open else f_txt_cool)
+                o_at = _fmt_ist_short(item.get("opened_at"))
+                c_at = "LIVE" if is_open else _fmt_ist_short(item.get("closed_at"))
+                dur_t = _fmt_duration(item.get("duration_sec"))
+                cur_or_exit = item.get("current_price") if is_open else item.get("exit_price")
+                tp1, tp2 = item.get("tp1_price"), item.get("tp2_price")
+                tp_txt = f"{tp1:.4g} / {tp2:.4g}" if (tp1 and tp2) else "-"
+                mrg_txt = f"${float(item.get('initial_margin') or 15):.0f} ({int(item.get('leverage') or 3)}x)"
+                pnl_val = float(item.get("unrealized_pnl") or 0.0) + float(item.get("partial_pnl") or 0.0) if is_open else float(item.get("net_pnl") or 0.0)
+                pnl_pct = float(item.get("pnl_pct") or 0.0)
+                note = str(item.get("entry_note") if is_open else (item.get("close_reason") or "-"))
+
+                ws_pp.write(r, 0, sym, f_coin[z])
+                ws_pp.write(r, 1, "SHORT", f_txt_red)
+                ws_pp.write(r, 2, st, st_fmt)
+                ws_pp.write(r, 3, o_at, f_txt_ctr[z])
+                ws_pp.write(r, 4, c_at, f_txt_amb if is_open else f_txt_ctr[z])
+                ws_pp.write(r, 5, dur_t, f_txt_ctr[z])
+                write_price(ws_pp, r, 6, item.get("entry_price"), z)
+                write_price(ws_pp, r, 7, cur_or_exit, z)
+                write_price(ws_pp, r, 8, item.get("sl_price"), z)
+                ws_pp.write(r, 9, tp_txt, f_txt_ctr[z])
+                ws_pp.write(r, 10, mrg_txt, f_txt_ctr[z])
+                pnl_str = f"{pnl_val:+.2f}"
+                ws_pp.write(r, 11, pnl_str, f_txt_grn if pnl_val > 0.05 else (f_txt_red if pnl_val < -0.05 else f_txt_ctr[z]))
+                ws_pp.write_number(r, 12, pnl_pct, f_pct_grn if pnl_pct > 0.005 else (f_pct_red if pnl_pct < -0.005 else f_pct_neu[z]))
+                ws_pp.write(r, 13, note, f_txt_left[z])
+                for ci, txt in ((0, sym), (2, st), (3, o_at), (4, c_at), (5, dur_t), (9, tp_txt), (10, mrg_txt), (13, note)):
+                    pp_lens[ci] = max(pp_lens.get(ci, 0), len(str(txt)))
+        _apply_adaptive_widths(ws_pp, pp_headers, pp_min_w, pp_lens)
 
     ws3 = wb.add_worksheet("Errors")
     e_headers = ["Category", "Source / Coin", "Error Detail"]
