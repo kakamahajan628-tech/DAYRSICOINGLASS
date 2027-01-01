@@ -184,7 +184,7 @@ def handler_for(service):
                 if not service.engine: return self.send(503,{"error":"Not ready"})
                 if path=="/api/watchlist":
                     latest=service.engine.snapshot() or {}
-                    return self.send(200,{"scheduled_ist":latest.get("scheduled_ist"),"scan_finished_at":latest.get("scan_finished_at"),"status":latest.get("status"),"coins":latest.get("coins",[]),"gainers":latest.get("gainers",[]),"onchain":latest.get("onchain",{}),"squeezes":latest.get("squeezes",{}),"sources":latest.get("sources",{})})
+                    return self.send(200,{"scheduled_ist":latest.get("scheduled_ist"),"scan_finished_at":latest.get("scan_finished_at"),"status":latest.get("status"),"coins":latest.get("coins",[]),"gainers":latest.get("gainers",[]),"onchain":latest.get("onchain",{}),"squeezes":latest.get("squeezes",{}),"paper":latest.get("paper",{}),"sources":latest.get("sources",{})})
                 if path=="/api/history":
                     import re
                     symbol=parse_qs(parsed.query).get("coin",[""])[0].upper()
